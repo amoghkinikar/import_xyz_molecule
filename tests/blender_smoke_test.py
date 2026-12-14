@@ -2,7 +2,8 @@
 
 Run from the repository root:
 
-    blender -b --factory-startup --python-exit-code 1 -P tests/blender_smoke_test.py
+    blender -b --factory-startup --python-exit-code 1 \
+        -P tests/blender_smoke_test.py
 
 On Windows, use the full path to blender.exe, e.g.
     "C:\\Program Files\\Blender Foundation\\Blender 5.1\\blender.exe" -b ...
@@ -127,7 +128,7 @@ def main():
 
     # ---- 3. periodic trajectory with changing cell ----------------------
     per_text = ""
-    for k, a in enumerate((5.0, 5.2)):
+    for a in (5.0, 5.2):
         per_text += (f'2\nLattice="{a} 0 0 0 20 0 0 0 20" '
                      'Properties=species:S:1:pos:R:3 pbc="T F F"\n'
                      f"C 0.5 10 10\nC {a - 0.9} 10 10\n")

@@ -211,7 +211,7 @@ def parse_xyz_stream(fh, known_symbols=None, first_line=None):
         raise ValueError(
             "The first line of an .xyz file must be the atom count; "
             f"got: {first.strip()!r}"
-        )
+        ) from None
 
     structure = _new_structure()
     comment = fh.readline().rstrip("\n")
@@ -305,7 +305,7 @@ def parse_xyz_stream(fh, known_symbols=None, first_line=None):
             raise ValueError(
                 f"Atom line {i + 1} has non-numeric coordinates: "
                 f"{line.strip()!r}"
-            )
+            ) from None
         structure["symbols"].append(symbol)
         structure["positions"].append((x, y, z))
 
@@ -322,7 +322,7 @@ def parse_xyz_stream(fh, known_symbols=None, first_line=None):
                 raise ValueError(
                     f"Atom line {i + 1}: could not read column(s) for "
                     f"'{attr}': {line.strip()!r}"
-                )
+                ) from None
             extra_values[attr].append(vals)
 
         # Plain xyz with anonymous trailing numeric columns.
@@ -484,7 +484,7 @@ def parse_csv(filepath):
         except ValueError:
             raise ValueError(
                 f"CSV row {i + 1} has non-numeric coordinates: {row!r}"
-            )
+            ) from None
         label = row[label_col] if label_col is not None and \
             label_col < len(row) and row[label_col] else "X"
         structure["symbols"].append(label)

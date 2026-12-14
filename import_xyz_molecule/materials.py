@@ -11,7 +11,7 @@ carried through bonds automatically.
 
 import bpy
 
-from .elements import hex_to_linear_rgb, srgb_to_linear
+from .elements import hex_to_linear_rgb
 
 # ---------------------------------------------------------------------------
 # Colormaps (sRGB control points, evenly spaced 0..1)
