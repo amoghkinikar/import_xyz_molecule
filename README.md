@@ -52,16 +52,56 @@ old version.
   background, optional Cycles quality. The camera and light exist only
   for the render, and your scene camera and render/colour settings are
   restored afterwards.
-- **Color** — color atoms and bonds by any scalar per-atom attribute
-  with viridis / plasma / coolwarm, or switch back to CPK element
-  colors. The dropdown lists the built-in physical attributes (atomic
-  number, covalent and van der Waals radius, element index, random
-  value) followed by every column imported from the file (charges,
-  spins, ...).
+- **Color** — color atoms and bonds by any scalar per-atom attribute,
+  or switch back to CPK element colors. The dropdown lists the built-in
+  physical attributes (atomic number, covalent and van der Waals
+  radius, element index, random value) followed by every column
+  imported from the file (charges, spins, ...). Choosing a colormap
+  (viridis, plasma, magma, cividis, coolwarm, grayscale) loads it into
+  the molecule's **Colormap** ramp, which is shown right in the panel
+  and can be edited freely there or in the node editor (see below).
 - **Instances** — swap the instanced object for any element (spheres →
   cats, trees, arrows...), per-instance random rotation / scale jitter
   with a seed, and alignment of instances to a vector attribute such as
   `forces` or the computed `BondDir`.
+
+## Editing in Geometry Nodes
+
+Every display option is a live Geometry Nodes input, so everything the
+sidebar does can also be changed, keyframed or extended in Blender's own
+tools.
+
+**Modifier panel.** The molecule's **Molecule** modifier groups its
+inputs into collapsible panels: *Style* (a Ball-and-Stick /
+Space-Filling / Licorice / Wireframe dropdown, atom scale, bond radius),
+*Visibility*, *Color* (attribute, automatic or manual range), *Bonds*
+(tube resolution, wireframe thickness), *Instances* (random rotation,
+scale jitter, seed, alignment) and *Animation* (dynamic bonds).
+
+![Modifier panel](docs/modifier_panel.png)
+
+**Node tree.** Open the *Geometry Nodes* workspace with a molecule
+selected. Its tree reads left to right in numbered frames:
+
+1. **Dynamic bonds** and **Display style**
+2. **Color by Attribute** — Named Attribute → range (automatic from the
+   data, or manual) → the **Colormap** Color Ramp → stored as
+   `ElementColor`. Add, move or recolour ramp stops as you like; the
+   imported element colours underneath are never overwritten.
+3. **Atoms** and 4. **Bonds**
+
+![Molecule node tree](docs/node_tree.png)
+
+The work inside stages 1, 3 and 4 is done by shared node groups
+(`XYZ Dynamic Bonds`, `XYZ Hidden`, `XYZ Atoms`, `XYZ Bonds`), each laid
+out in labelled frames; press `Tab` on a group node to look inside. They
+are shared by every molecule in the file, so an edit there changes all
+molecules — use the group's *Make Single User* button first if you want
+a one-off change.
+
+Molecules imported with version 2.2.0 or older get the new tree the next
+time you press **Reload From File**; their style and display settings
+are kept.
 
 ## Extended XYZ (ASE)
 
@@ -165,7 +205,13 @@ blender -b --factory-startup --python-exit-code 1 -P tests/blender_smoke_test.py
 ```
 
 The first needs only Python; the second runs inside Blender and checks
-import, the node tree, trajectory animation and the figure render.
+import, the node tree, colormaps, the sidebar operators, trajectory
+animation and the figure render. Lint with `ruff check .` (config in
+`pyproject.toml`).
+
+GitHub Actions runs all three on every push. Pushing a tag such as
+`v2.3.0` that matches the version in `blender_manifest.toml` builds the
+installable zip and attaches it to a GitHub release.
 
 ## License
 

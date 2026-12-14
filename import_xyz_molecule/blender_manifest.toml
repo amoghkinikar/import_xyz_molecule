@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "import_xyz_molecule"
-version = "2.2.0"
+version = "2.3.0"
 name = "XYZ Molecule Importer"
 tagline = "Import .xyz/extxyz structures and trajectories as molecules"
 maintainer = "Amogh Kinikar"
