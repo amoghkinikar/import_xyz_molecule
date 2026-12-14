@@ -1,5 +1,42 @@
 # Changelog
 
+## 2.3.0
+
+### Added
+- The Geometry Nodes tree is organised for editing: four numbered,
+  labelled frames in the molecule's tree, with the work done by shared
+  node groups (`XYZ Dynamic Bonds`, `XYZ Hidden`, `XYZ Atoms`,
+  `XYZ Bonds`) that are laid out in frames too.
+- Color by Attribute now runs in Geometry Nodes through an editable
+  **Colormap** Color Ramp (also shown in the sidebar Color panel), with
+  an automatic or manual range. New presets: Magma, Cividis, Grayscale,
+  and *Keep Node Ramp*.
+- Modifier inputs are grouped into collapsible panels; Style is a
+  dropdown instead of a number.
+- New inputs that were hard-coded before: Bond Resolution and Wireframe
+  Bond Scale.
+- Reload From File upgrades molecules made by older versions to the new
+  node tree.
+
+### Changed
+- Color by Attribute no longer overwrites the imported element colours;
+  Color by Element simply switches it off.
+- Choosing a colormap loads it immediately; Apply no longer resets a
+  hand-edited ramp.
+- Hide Hydrogens no longer runs a nested operator.
+- Render Figure reports failed setting restores on the console instead
+  of ignoring them.
+
+### Removed
+- `bl_info` and code paths for Blender 4.x (the add-on requires 5.1+).
+  This also drops two EEVEE ambient-occlusion settings that no longer
+  exist in 5.1 and were already being skipped.
+
+### Development
+- ruff configuration, a smoke test covering every sidebar operator, CSV
+  import, the node tree and the upgrade path (71 checks), and GitHub
+  Actions for tests and releases.
+
 ## 2.2.0
 
 ### Added

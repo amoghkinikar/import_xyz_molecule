@@ -1,0 +1,54 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+env:
+  BLENDER_VERSION: "5.1.2"
+  BLENDER_SERIES: "5.1"
+
+jobs:
+  lint-and-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install ruff
+      - name: Lint
+        run: ruff check .
+      - name: Unit tests (no Blender)
+        run: python -m unittest -v tests.test_core
+
+  blender:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries for Blender (software OpenGL)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb libgl1 libegl1 libglx-mesa0 mesa-utils \
+            libxi6 libxkbcommon0 libxrender1 libsm6 libxxf86vm1 \
+            libxfixes3 libxkbcommon-x11-0
+      - name: Cache Blender
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: blender
+          key: blender-${{ env.BLENDER_VERSION }}-linux-x64
+      - name: Download Blender
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          url="https://download.blender.org/release/Blender${BLENDER_SERIES}/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          curl -fsSL "$url" -o blender.tar.xz
+          mkdir blender
+          tar -xf blender.tar.xz -C blender --strip-components=1
+      - name: Validate the extension manifest
+        run: ./blender/blender --factory-startup --command extension validate import_xyz_molecule
+      - name: Blender smoke test
+        run: |
+          xvfb-run -a ./blender/blender -b --factory-startup \
+            --python-exit-code 1 -P tests/blender_smoke_test.py

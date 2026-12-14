@@ -1,0 +1,15 @@
+# Development tooling only. The add-on itself is described by
+# import_xyz_molecule/blender_manifest.toml.
+
+[tool.ruff]
+line-length = 79
+target-version = "py313"  # Blender 5.1 bundles Python 3.13
+extend-exclude = ["dist"]
+
+[tool.ruff.lint]
+# pyflakes, pycodestyle errors/warnings, bugbear
+select = ["F", "E", "W", "B"]
+ignore = [
+    "B905",  # zip() without strict=: the code relies on equal lengths
+]
+

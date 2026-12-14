@@ -16,7 +16,7 @@ from bpy.props import (
 )
 from bpy.types import PropertyGroup
 
-from . import builder, nodes
+from . import builder, materials, nodes
 from .materials import COLORMAP_ITEMS
 
 # Dynamic EnumProperty items must stay referenced from Python, or Blender
@@ -121,8 +121,9 @@ def element_counts(obj):
 # These are real add-on properties stored on the molecule object. Each one
 # pushes its value into the Geometry Nodes modifier when changed. Drawing
 # these -- instead of the modifier's own ID-properties -- means the sidebar
-# never depends on when Blender chooses to create those ID-properties,
-# which differs between 4.x and 5.x and left the controls blank.
+# never depends on when Blender chooses to create those ID-properties
+# (which has changed between Blender versions and left the controls
+# blank).
 
 # (property name, node group input socket name)
 DISPLAY_SOCKETS = (
@@ -261,6 +262,19 @@ def seed_display_settings(obj, **values):
     return sync_display_to_modifier(obj)
 
 
+def _load_colormap_preset(self, context):
+    """Colormap dropdown changed: copy the preset into the active
+    molecule's Colormap ramp right away."""
+    if self.colormap == 'KEEP':
+        return
+    obj = active_molecule(context)
+    mod = nodes.find_molecule_modifier(obj)
+    ramp = nodes.find_colormap_node(mod)
+    if ramp is not None:
+        materials.set_ramp_colormap(ramp, self.colormap)
+        obj.update_tag()
+
+
 class XYZMoleculeToolSettings(PropertyGroup):
     """Sidebar tool settings (stored per scene)."""
 
@@ -286,8 +300,11 @@ class XYZMoleculeToolSettings(PropertyGroup):
     )
     colormap: EnumProperty(
         name="Colormap",
+        description="Load a preset into the molecule's Colormap ramp "
+                    "(the ramp itself stays editable)",
         items=COLORMAP_ITEMS,
-        default='VIRIDIS',
+        default='KEEP',
+        update=_load_colormap_preset,
     )
     color_auto_range: BoolProperty(
         name="Auto Range",

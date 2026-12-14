@@ -109,7 +109,8 @@ class TestTrajectory(unittest.TestCase):
         asm = trajectory.assemble([pos], [lattice], radii, pbc=(1, 1, 0))
         gpos, gsrc, gbonds = bonds.compute_periodic_ghosts(
             pos, radii, lattice, pbc=(1, 1, 0))
-        self.assertEqual(asm["edges"], bonds.compute_bonds(pos, radii) + gbonds)
+        self.assertEqual(asm["edges"],
+                         bonds.compute_bonds(pos, radii) + gbonds)
         self.assertEqual(asm["ghost_sources"], gsrc)
         self.assertEqual(asm["positions"][0], pos + gpos)
 
@@ -134,7 +135,8 @@ class TestTrajectory(unittest.TestCase):
         self.assertTrue(asm["ghost_sources"])
         for g, src in enumerate(asm["ghost_sources"]):
             for k in range(2):
-                dx = asm["positions"][k][n + g][0] - asm["positions"][k][src][0]
+                frame = asm["positions"][k]
+                dx = frame[n + g][0] - frame[src][0]
                 self.assertAlmostEqual(abs(dx), 5.0)
 
     def test_unwrap_triclinic_cell(self):
