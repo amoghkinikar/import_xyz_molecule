@@ -1,0 +1,44 @@
+name: Release
+
+# Push a tag such as v2.3.0 (matching blender_manifest.toml) to build the
+# installable extension zip and attach it to a GitHub release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  BLENDER_VERSION: "5.1.2"
+  BLENDER_SERIES: "5.1"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag matches the manifest version
+        run: |
+          manifest=$(grep -E '^version *=' import_xyz_molecule/blender_manifest.toml | sed -E 's/.*"(.*)".*/\1/')
+          if [ "v$manifest" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match manifest version $manifest"
+            exit 1
+          fi
+      - name: Download Blender
+        run: |
+          url="https://download.blender.org/release/Blender${BLENDER_SERIES}/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          curl -fsSL "$url" -o blender.tar.xz
+          mkdir blender
+          tar -xf blender.tar.xz -C blender --strip-components=1
+      - name: Build the extension zip
+        run: |
+          mkdir dist
+          ./blender/blender --factory-startup --command extension build \
+            --source-dir import_xyz_molecule --output-dir dist
+          ls -l dist
+      - name: Publish the GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          body: See CHANGELOG.md for what changed.
