@@ -650,6 +650,13 @@ def build_molecule(context, structure, elements, mol_name, settings,
                         if isinstance(data, bpy.types.Mesh):
                             bpy.data.meshes.remove(data)
                 bpy.data.collections.remove(atom_col)
+            atom_col = new_col
+
+        # Trees made by add-on 2.2.0 or older are one flat node soup with
+        # no colour stage: replace them with the organised tree.
+        mod = nodes.find_molecule_modifier(obj)
+        if nodes.needs_upgrade(mod):
+            upgrade_node_tree(obj, mod, mol_name, atom_col, settings)
 
     # ---- object bookkeeping ---------------------------------------------
     obj[PROP_FLAG] = 1
@@ -720,3 +727,31 @@ def build_molecule(context, structure, elements, mol_name, settings,
     context.view_layer.objects.active = obj
     obj.select_set(True)
     return obj, info
+
+
+def upgrade_node_tree(obj, mod, mol_name, atom_col, settings):
+    """Swap an old-style molecule modifier for a freshly built one,
+    keeping the display style and every input value the new tree also
+    has."""
+    old_tree = mod.node_group
+    kept = {}
+    for name in nodes.stored_socket_map(old_tree, nodes.SOCKET_ID_KEY):
+        value = nodes.get_gn_input(mod, name)
+        if value is not None:
+            kept[name] = value
+    index = list(obj.modifiers).index(mod)
+    obj.modifiers.remove(mod)
+    if old_tree is not None and old_tree.users == 0:
+        bpy.data.node_groups.remove(old_tree)
+
+    new_mod = nodes.create_molecule_geometry_nodes(
+        obj, materials.create_atom_material(mol_name),
+        materials.create_bond_material(mol_name), atom_col,
+        group_name=f"{mol_name}_GN",
+        atom_scale=settings.get("atom_scale", 0.7),
+        bond_radius=settings.get("bond_radius", 0.1),
+    )
+    obj.modifiers.move(len(obj.modifiers) - 1, index)
+    for name, value in kept.items():
+        nodes.set_gn_input(new_mod, name, value)
+    return new_mod

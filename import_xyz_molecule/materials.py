@@ -4,9 +4,10 @@ One atom material and one bond material serve every element: both read the
 ``ElementColor`` attribute (per instance for atoms, per mesh point for
 bonds, which gives bonds a smooth two-tone gradient).
 
-Colormaps (viridis, plasma, coolwarm) are applied CPU-side by rewriting the
-``ElementColor`` attribute, so they work with the same materials and are
-carried through bonds automatically.
+Colormaps are applied in the molecule's Geometry Nodes tree: the presets
+below fill its "Colormap" Color Ramp, which the user can then edit. The
+CPU path (``apply_colormap_to_mesh``) only serves molecules imported by
+add-on 2.2.0 or older until they are reloaded.
 """
 
 import bpy
@@ -24,18 +25,74 @@ COLORMAPS = {
     # Matplotlib plasma.
     "PLASMA": ["0D0887", "46039F", "7201A8", "9C179E", "BD3786",
                "D8576B", "ED7953", "FB9F3A", "FDCA26", "F0F921"],
+    # Matplotlib magma.
+    "MAGMA": ["000004", "180F3D", "440F76", "721F81", "9E2F7F",
+              "CD4071", "F1605D", "FD9668", "FECA8D", "FCFDBF"],
+    # Matplotlib cividis -- optimised for colour-vision deficiency.
+    "CIVIDIS": ["00224E", "123570", "3B496C", "575D6D", "707173",
+                "8A8678", "A59C74", "C3B369", "E1CC55", "FEE838"],
     # Moreland coolwarm -- diverging; ideal for signed data (charges).
     "COOLWARM": ["3B4CC0", "6688EE", "88BBFF", "B8D0F9", "DDDDDD",
                  "F5C4AD", "F49A7B", "DD604D", "B40426"],
+    "GRAYSCALE": ["000000", "FFFFFF"],
 }
 
 COLORMAP_ITEMS = [
     ('VIRIDIS', "Viridis", "Perceptually uniform sequential colormap"),
     ('PLASMA', "Plasma", "Perceptually uniform sequential colormap"),
+    ('MAGMA', "Magma", "Perceptually uniform sequential colormap"),
+    ('CIVIDIS', "Cividis",
+     "Sequential colormap readable with colour-vision deficiency"),
     ('COOLWARM', "Coolwarm",
      "Diverging blue-white-red colormap (good for signed data like "
      "charges)"),
+    ('GRAYSCALE', "Grayscale", "Black to white"),
+    ('KEEP', "Keep Node Ramp",
+     "Use the Colormap Color Ramp as edited in the Geometry Nodes tree"),
 ]
+
+
+def set_ramp_colormap(ramp_node, name):
+    """Fill a Color Ramp node with the stops of preset ``name``."""
+    stops = COLORMAPS.get(name)
+    if stops is None:
+        return False
+    ramp = ramp_node.color_ramp
+    ramp.color_mode = 'RGB'
+    ramp.interpolation = 'LINEAR'
+    elements = ramp.elements
+    while len(elements) > 2:            # a ramp keeps at least one stop
+        elements.remove(elements[-1])
+    if len(elements) < 2:
+        elements.new(1.0)
+    colors = [(*hex_to_linear_rgb(h)[:3], 1.0) for h in stops]
+    last = len(stops) - 1
+    # The collection stays sorted by position, so set both ends first and
+    # create each inner stop at its final position.
+    elements[0].position = 0.0
+    elements[0].color = colors[0]
+    elements[-1].position = 1.0
+    elements[-1].color = colors[-1]
+    for i in range(1, last):
+        elements.new(i / last).color = colors[i]
+    return True
+
+
+def attribute_range(mesh, attr_name):
+    """(min, max) of a scalar point attribute; raises ValueError."""
+    attr = mesh.attributes.get(attr_name)
+    if attr is None or attr.domain != 'POINT':
+        raise ValueError(f"No point attribute named '{attr_name}'.")
+    if attr.data_type not in ('FLOAT', 'INT', 'BOOLEAN'):
+        raise ValueError(
+            f"Attribute '{attr_name}' is {attr.data_type}; color-by needs "
+            "a scalar attribute."
+        )
+    values = [0.0] * len(attr.data)
+    attr.data.foreach_get("value", values)
+    if not values:
+        raise ValueError(f"Attribute '{attr_name}' is empty.")
+    return float(min(values)), float(max(values))
 
 
 def sample_colormap(name, t):

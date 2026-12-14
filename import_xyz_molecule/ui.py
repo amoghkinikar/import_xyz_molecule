@@ -195,6 +195,16 @@ class VIEW3D_PT_xyz_color(XYZMoleculePanelMixin, Panel):
         row.operator("xyz_molecule.color_by_element",
                      text="By Element")
 
+        # The molecule's own Colormap ramp, editable right here; the same
+        # node sits in the Geometry Nodes tree (frame "Color by Attribute").
+        mod = nodes.find_molecule_modifier(active_molecule(context))
+        ramp = nodes.find_colormap_node(mod)
+        if ramp is not None:
+            box = layout.box()
+            box.label(text="Colormap (also in the node tree)",
+                      icon='NODETREE')
+            box.template_color_ramp(ramp, "color_ramp", expand=True)
+
 
 class VIEW3D_PT_xyz_instances(XYZMoleculePanelMixin, Panel):
     bl_label = "Instances"

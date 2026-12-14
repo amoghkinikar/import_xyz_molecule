@@ -1,13 +1,30 @@
-"""Geometry Nodes tree for the molecule object.
+"""Geometry Nodes trees for the molecule object.
 
-One node group drives everything the sidebar exposes:
+Each molecule gets one small top-level tree (``<name>_GN``), laid out left
+to right in numbered, labelled frames:
 
-* Style switch: 0 Ball-and-Stick, 1 Space-Filling, 2 Licorice, 3 Wireframe.
-* Per-element / per-atom hiding via the ``ElementHidden`` point attribute.
-* Ghost-atom visibility (periodic images) via the ``IsGhost`` attribute.
-* Per-instance variation: random rotation, scale jitter, seed.
-* Optional alignment of instances to a per-point vector attribute
-  (e.g. ``forces`` from extxyz, or the computed ``BondDir``).
+    Group Input -> 1 Dynamic bonds -> 2 Color by Attribute
+    -> 3 Atoms / 4 Bonds -> Join -> Group Output
+
+The work is done by shared node groups that every molecule reuses, each
+organised into labelled frames inside:
+
+* ``XYZ Dynamic Bonds``: drop bonds longer than their per-edge
+  ``BondCutoff`` at the current frame (trajectories).
+* ``XYZ Hidden``: field that is 1 for atoms of hidden elements and for
+  periodic ghost atoms while ghosts are switched off.
+* ``XYZ Atoms``: style-dependent radii, alignment, random variation and
+  instancing of the per-element template objects.
+* ``XYZ Bonds``: bond tubes (radius, resolution, wireframe thinning).
+
+The colormap lives in the molecule's own tree (frame 2): a Named
+Attribute is normalised (automatic or manual range) and run through the
+"Colormap" Color Ramp, whose stops can be edited freely, then stored as
+``ElementColor``. The imported element colours stay untouched on the
+mesh, so switching Color by Attribute off restores them.
+
+The modifier panel groups the inputs into collapsible panels (Style,
+Visibility, Color, Bonds, Instances, Animation).
 
 Requires Blender 5.1 or newer (see blender_manifest.toml).
 """
@@ -15,6 +32,22 @@ Requires Blender 5.1 or newer (see blender_manifest.toml).
 import json
 
 import bpy
+
+from . import materials
+
+# Bump when a shared group's interface or nodes change: groups with an
+# older version are rebuilt in place the next time a molecule is built.
+SHARED_GROUP_VERSION = 1
+SHARED_VERSION_KEY = "xyz_group_version"
+
+GROUP_DYNAMIC_BONDS = "XYZ Dynamic Bonds"
+GROUP_HIDDEN = "XYZ Hidden"
+GROUP_ATOMS = "XYZ Atoms"
+GROUP_BONDS = "XYZ Bonds"
+
+# Node names in the per-molecule tree that code looks up later.
+COLORMAP_NODE_NAME = "Colormap"
+TEMPLATES_NODE_NAME = "Atom Templates"
 
 # Keys under which the build stores a name -> identifier map and a
 # name -> default map on the node group, so lookups never have to walk
@@ -179,12 +212,88 @@ def find_molecule_modifier(obj):
     return None
 
 
-def _new_float_input(iface, name, default, minimum=None, maximum=None,
-                     description=""):
-    sock = iface.new_socket(name, in_out='INPUT',
-                            socket_type='NodeSocketFloat',
-                            description=description)
-    sock.default_value = default
+# ---------------------------------------------------------------------------
+# Small building helpers
+# ---------------------------------------------------------------------------
+
+# Frame colours (linear RGB), one per kind of stage.
+_FRAME_COLORS = {
+    "logic": (0.20, 0.26, 0.32),
+    "color": (0.34, 0.24, 0.16),
+    "atoms": (0.18, 0.30, 0.22),
+    "bonds": (0.30, 0.20, 0.30),
+}
+
+
+class _Builder:
+    """Thin wrapper that creates, labels, frames and places nodes."""
+
+    def __init__(self, ng):
+        self.ng = ng
+        self.links = ng.links
+
+    def frame(self, label, kind="logic"):
+        fr = self.ng.nodes.new("NodeFrame")
+        fr.label = label
+        fr.label_size = 18
+        fr.shrink = True
+        fr.use_custom_color = True
+        fr.color = _FRAME_COLORS[kind]
+        return fr
+
+    def node(self, idname, x, y, frame=None, label=None, name=None,
+             **props):
+        node = self.ng.nodes.new(idname)
+        for key, value in props.items():    # data_type etc. come first
+            setattr(node, key, value)
+        if frame is not None:
+            node.parent = frame
+        node.location_absolute = (x, y)
+        if label:
+            node.label = label
+        if name:
+            node.name = name
+        return node
+
+    def named(self, attr_name, data_type, x, y, frame=None):
+        node = self.node("GeometryNodeInputNamedAttribute", x, y, frame,
+                         label=attr_name, data_type=data_type)
+        node.inputs["Name"].default_value = attr_name
+        return node
+
+    def math(self, operation, x, y, frame=None, label=None, b=None):
+        node = self.node("ShaderNodeMath", x, y, frame, label=label,
+                         operation=operation)
+        if b is not None:
+            node.inputs[1].default_value = b
+        return node
+
+    def boolean(self, operation, x, y, frame=None, label=None):
+        return self.node("FunctionNodeBooleanMath", x, y, frame,
+                         label=label, operation=operation)
+
+    def switch(self, input_type, x, y, frame=None, label=None):
+        return self.node("GeometryNodeSwitch", x, y, frame, label=label,
+                         input_type=input_type)
+
+    def compare_int(self, a_socket, value, x, y, frame=None, label=None):
+        cmp = self.node("FunctionNodeCompare", x, y, frame, label=label,
+                        data_type='INT', operation='EQUAL')
+        self.links.new(a_socket, _socket(cmp, "A", {'INT'}))
+        _socket(cmp, "B", {'INT'}).default_value = value
+        return cmp
+
+    def link(self, from_socket, to_socket):
+        self.links.new(from_socket, to_socket)
+
+
+def _add_socket(ng, name, socket_type, in_out='INPUT', default=None,
+                minimum=None, maximum=None, description="", parent=None):
+    sock = ng.interface.new_socket(name, in_out=in_out,
+                                   socket_type=socket_type,
+                                   description=description, parent=parent)
+    if default is not None:
+        sock.default_value = default
     if minimum is not None:
         sock.min_value = minimum
     if maximum is not None:
@@ -192,499 +301,686 @@ def _new_float_input(iface, name, default, minimum=None, maximum=None,
     return sock
 
 
+def _shared_group(name, build):
+    """Return the shared node group ``name``, (re)building it when it is
+    missing or was made by an older version of the add-on."""
+    ng = bpy.data.node_groups.get(name)
+    if ng is not None and ng.get(SHARED_VERSION_KEY) == SHARED_GROUP_VERSION:
+        return ng
+    if ng is None:
+        ng = bpy.data.node_groups.new(name, 'GeometryNodeTree')
+    else:
+        ng.interface.clear()
+        ng.nodes.clear()
+    build(ng)
+    ng[SHARED_VERSION_KEY] = SHARED_GROUP_VERSION
+    return ng
+
+
+def _group_node(b, group, x, y, frame=None, label=None, name=None):
+    node = b.node("GeometryNodeGroup", x, y, frame, label=label, name=name)
+    node.node_tree = group
+    return node
+
+
+def _tidy(ng):
+    """Give every frame its own Group Input showing only the sockets that
+    frame uses (no wires across the canvas), hide unused sockets and
+    deselect everything."""
+    group_inputs = [n for n in ng.nodes if n.bl_idname == "NodeGroupInput"]
+    if len(group_inputs) == 1:
+        source = group_inputs[0]
+        outputs = list(source.outputs)
+        by_frame = {}
+        for link in list(ng.links):
+            if link.from_node == source and link.to_node.parent is not None:
+                by_frame.setdefault(link.to_node.parent.name, []).append(
+                    (outputs.index(link.from_socket), link.to_socket))
+                ng.links.remove(link)
+        for frame_name, targets in by_frame.items():
+            frame = ng.nodes[frame_name]
+            children = [n for n in ng.nodes if n.parent == frame]
+            left = min(n.location_absolute[0] for n in children)
+            top = max(n.location_absolute[1] for n in children)
+            gin = ng.nodes.new("NodeGroupInput")
+            gin.parent = frame
+            gin.location_absolute = (left - 200, top)
+            for index, to_socket in targets:
+                ng.links.new(gin.outputs[index], to_socket)
+        if not any(link.from_node == source for link in ng.links):
+            ng.nodes.remove(source)
+    for node in ng.nodes:
+        node.select = False
+        if node.bl_idname == "NodeGroupInput":
+            for sock in node.outputs:
+                sock.hide = not sock.is_linked
+
+
+def _io(b, in_x, out_x, y=0):
+    gin = b.node("NodeGroupInput", in_x, y)
+    gout = b.node("NodeGroupOutput", out_x, y)
+    return gin.outputs, gout.inputs
+
+
+# ---------------------------------------------------------------------------
+# Automatic layout
+# ---------------------------------------------------------------------------
+
+_GAP_X = 60          # between node columns inside a frame
+_GAP_Y = 30          # between stacked nodes
+_FRAME_GAP_X = 160   # between stage columns of frames
+_FRAME_GAP_Y = 120   # between frames stacked in one stage column
+
+
+def _node_height(node):
+    """Rough drawn height (node editor units) of an expanded node."""
+    rows = sum(1 for s in node.outputs if s.enabled and not s.hide)
+    rows += sum(1 for s in node.inputs if s.enabled and not s.hide)
+    extra = 140 if node.bl_idname == "ShaderNodeValToRGB" else 0
+    return 44 + 24 * rows + extra
+
+
+def _layout_block(nodes, links, orig):
+    """Place ``nodes`` in columns by link depth (within the block) and
+    return the block's (width, height). Positions are relative to (0, 0)
+    at the block's top-left; the caller offsets them."""
+    members = set(nodes)
+    depth = {n: 0 for n in nodes}
+    for _ in range(len(nodes)):            # longest path, DAG relaxation
+        changed = False
+        for link in links:
+            a, b = link.from_node, link.to_node
+            if a in members and b in members and depth[b] <= depth[a]:
+                depth[b] = depth[a] + 1
+                changed = True
+        if not changed:
+            break
+    columns = {}
+    for n in nodes:
+        columns.setdefault(depth[n], []).append(n)
+    x, height, placed = 0, 0, {}
+    for col in sorted(columns):
+        # keep the vertical order the builder intended
+        column = sorted(columns[col], key=lambda n: -orig[n.name][1])
+        y = 0
+        for n in column:
+            placed[n] = (x, y)
+            y -= _node_height(n) + _GAP_Y
+        height = max(height, -y)
+        x += max(n.width for n in column) + _GAP_X
+    return x - _GAP_X, height, placed
+
+
+def _auto_layout(ng, stages):
+    """Arrange ``ng``: ``stages`` is a list of stage columns, each a list
+    of frame labels stacked top to bottom; nodes outside frames follow in
+    their own columns, ordered by the x the builder gave them."""
+    links = list(ng.links)
+    orig = {n.name: tuple(n.location_absolute) for n in ng.nodes}
+    frames = {n.label: n for n in ng.nodes if n.bl_idname == "NodeFrame"}
+    x = 0.0
+    total_height = 0.0
+    for stage in stages:
+        y = 0.0
+        width = 0.0
+        for label in stage:
+            frame = frames[label]
+            kids = [n for n in ng.nodes if n.parent == frame]
+            w, h, placed = _layout_block(kids, links, orig)
+            for n, (dx, dy) in placed.items():
+                n.location_absolute = (x + dx, y + dy)
+            y -= h + _FRAME_GAP_Y
+            width = max(width, w)
+        total_height = max(total_height, -y)
+        x += width + _FRAME_GAP_X
+    loose = sorted((n for n in ng.nodes
+                    if n.parent is None and n.bl_idname != "NodeFrame"),
+                   key=lambda n: orig[n.name][0])
+    if stages:
+        middle = -total_height / 3
+    else:
+        middle = 0.0
+    inputs = [n for n in loose if n.bl_idname == "NodeGroupInput"]
+    others = [n for n in loose if n.bl_idname != "NodeGroupInput"]
+    if inputs:                             # a leftover shared Group Input
+        for n in ng.nodes:
+            if n.bl_idname != "NodeFrame" and n not in inputs:
+                n.location_absolute = (n.location_absolute[0]
+                                       + 260, n.location_absolute[1])
+        x += 260
+        for n in inputs:
+            n.location_absolute = (0, middle)
+    for n in others:
+        n.location_absolute = (x, middle)
+        x += n.width + _GAP_X + 40
+
+
+# ---------------------------------------------------------------------------
+# Shared group: XYZ Hidden (field)
+# ---------------------------------------------------------------------------
+
+def _build_hidden(ng):
+    ng.description = ("1 for atoms of hidden elements and for periodic "
+                      "ghost atoms while ghosts are switched off")
+    _add_socket(ng, "Show Ghost Atoms", 'NodeSocketBool', default=True)
+    _add_socket(ng, "Hidden", 'NodeSocketFloat', in_out='OUTPUT')
+
+    b = _Builder(ng)
+    gi, go = _io(b, -800, 300)
+    fr = b.frame("hidden = max(ElementHidden, IsGhost x ghosts off)")
+    elem_hidden = b.named("ElementHidden", 'FLOAT', -550, 120, fr)
+    is_ghost = b.named("IsGhost", 'FLOAT', -550, -60, fr)
+    ghosts_off = b.math('SUBTRACT', -550, -240, fr, "Ghosts Off")
+    ghosts_off.inputs[0].default_value = 1.0
+    b.link(gi["Show Ghost Atoms"], ghosts_off.inputs[1])
+    ghost_hidden = b.math('MULTIPLY', -320, -100, fr)
+    b.link(is_ghost.outputs["Attribute"], ghost_hidden.inputs[0])
+    b.link(ghosts_off.outputs["Value"], ghost_hidden.inputs[1])
+    hidden = b.math('MAXIMUM', -120, 40, fr, "Hidden")
+    b.link(elem_hidden.outputs["Attribute"], hidden.inputs[0])
+    b.link(ghost_hidden.outputs["Value"], hidden.inputs[1])
+    b.link(hidden.outputs["Value"], go["Hidden"])
+    _tidy(ng)
+    _auto_layout(ng, [[fr.label]])
+
+
+# ---------------------------------------------------------------------------
+# Shared group: XYZ Dynamic Bonds
+# ---------------------------------------------------------------------------
+
+def _build_dynamic_bonds(ng):
+    ng.description = ("Remove bonds longer than their per-edge "
+                      "BondCutoff at the current frame (trajectories)")
+    _add_socket(ng, "Geometry", 'NodeSocketGeometry')
+    _add_socket(ng, "Dynamic Bonds", 'NodeSocketBool', default=False)
+    _add_socket(ng, "Geometry", 'NodeSocketGeometry', in_out='OUTPUT')
+
+    b = _Builder(ng)
+    gi, go = _io(b, -1000, 400)
+    fr = b.frame("Bond longer than its cutoff?")
+    edge_verts = b.node("GeometryNodeInputMeshEdgeVertices", -760, 0, fr)
+    length = b.node("ShaderNodeVectorMath", -560, 0, fr,
+                    label="Bond Length", operation='DISTANCE')
+    b.link(edge_verts.outputs["Position 1"], length.inputs[0])
+    b.link(edge_verts.outputs["Position 2"], length.inputs[1])
+    cutoff = b.named("BondCutoff", 'FLOAT', -560, -180, fr)
+    too_long = b.node("FunctionNodeCompare", -360, -60, fr,
+                      label="Too Long", data_type='FLOAT',
+                      operation='GREATER_THAN')
+    b.link(_socket(length, "Value", output=True),
+           _socket(too_long, "A", {'VALUE'}))
+    b.link(cutoff.outputs["Attribute"], _socket(too_long, "B", {'VALUE'}))
+    drop = b.boolean('AND', -180, -60, fr, "Drop Bond")
+    b.link(gi["Dynamic Bonds"], drop.inputs[0])
+    b.link(too_long.outputs["Result"], drop.inputs[1])
+
+    delete = b.node("GeometryNodeDeleteGeometry", 120, 120,
+                    label="Delete Long Bonds", domain='EDGE',
+                    mode='EDGE_FACE')     # keep the vertices (atoms)
+    b.link(gi["Geometry"], delete.inputs["Geometry"])
+    b.link(drop.outputs["Boolean"], delete.inputs["Selection"])
+    b.link(delete.outputs["Geometry"], go["Geometry"])
+    _tidy(ng)
+    _auto_layout(ng, [[fr.label]])
+
+
+# ---------------------------------------------------------------------------
+# Shared group: XYZ Atoms
+# ---------------------------------------------------------------------------
+
+def _build_atoms(ng):
+    ng.description = ("Instance the per-element template objects on the "
+                      "visible atoms, sized by display style")
+    _add_socket(ng, "Geometry", 'NodeSocketGeometry')
+    _add_socket(ng, "Templates", 'NodeSocketGeometry',
+                description="Collection Info instances, one per element")
+    _add_socket(ng, "Style", 'NodeSocketInt', default=0, minimum=0,
+                maximum=3)
+    _add_socket(ng, "Atom Scale", 'NodeSocketFloat', default=0.7,
+                minimum=0.0)
+    _add_socket(ng, "Bond Radius", 'NodeSocketFloat', default=0.1,
+                minimum=0.0)
+    _add_socket(ng, "Show Atoms", 'NodeSocketBool', default=True)
+    _add_socket(ng, "Show Ghost Atoms", 'NodeSocketBool', default=True)
+    _add_socket(ng, "Dynamic Bonds", 'NodeSocketBool', default=False)
+    _add_socket(ng, "Random Rotation", 'NodeSocketFloat', default=0.0,
+                minimum=0.0, maximum=1.0)
+    _add_socket(ng, "Scale Jitter", 'NodeSocketFloat', default=0.0,
+                minimum=0.0, maximum=1.0)
+    _add_socket(ng, "Seed", 'NodeSocketInt', default=0)
+    _add_socket(ng, "Align to Vector", 'NodeSocketBool', default=False)
+    _add_socket(ng, "Vector Attribute", 'NodeSocketString',
+                default="BondDir")
+    _add_socket(ng, "Atoms", 'NodeSocketGeometry', in_out='OUTPUT')
+
+    b = _Builder(ng)
+    gi, go = _io(b, -1900, 1560)
+    hidden_group = _shared_group(GROUP_HIDDEN, _build_hidden)
+
+    # ---- which atoms are drawn -------------------------------------------
+    fr = b.frame("Which atoms are drawn")
+    hidden = _group_node(b, hidden_group, -1600, 700, fr, "Hidden")
+    b.link(gi["Show Ghost Atoms"], hidden.inputs["Show Ghost Atoms"])
+    hide = b.math('GREATER_THAN', -1400, 700, fr, "Hidden > 0.5", b=0.5)
+    b.link(hidden.outputs["Hidden"], hide.inputs[0])
+    # A ghost only terminates a periodic bond: once dynamic bonds removed
+    # that bond, hide the ghost too.
+    neighbors = b.node("GeometryNodeInputMeshVertexNeighbors", -1600, 500,
+                       fr)
+    no_bonds = b.node("FunctionNodeCompare", -1400, 500, fr,
+                      label="No Bonds Left", data_type='INT',
+                      operation='EQUAL')
+    b.link(neighbors.outputs["Vertex Count"],
+           _socket(no_bonds, "A", {'INT'}))
+    _socket(no_bonds, "B", {'INT'}).default_value = 0
+    is_ghost = b.named("IsGhost", 'BOOLEAN', -1400, 340, fr)
+    orphan = b.boolean('AND', -1200, 520, fr, "Dynamic & No Bonds")
+    b.link(gi["Dynamic Bonds"], orphan.inputs[0])
+    b.link(no_bonds.outputs["Result"], orphan.inputs[1])
+    orphan_ghost = b.boolean('AND', -1040, 460, fr, "Orphan Ghost")
+    b.link(orphan.outputs["Boolean"], orphan_ghost.inputs[0])
+    b.link(is_ghost.outputs["Attribute"], orphan_ghost.inputs[1])
+    drop = b.boolean('OR', -880, 620, fr, "Drop Atom")
+    b.link(hide.outputs["Value"], drop.inputs[0])
+    b.link(orphan_ghost.outputs["Boolean"], drop.inputs[1])
+    delete = b.node("GeometryNodeDeleteGeometry", -700, 820, fr,
+                    label="Delete Hidden Atoms", domain='POINT')
+    b.link(gi["Geometry"], delete.inputs["Geometry"])
+    b.link(drop.outputs["Boolean"], delete.inputs["Selection"])
+    points = b.node("GeometryNodeMeshToPoints", -500, 820, fr)
+    b.link(delete.outputs["Geometry"], points.inputs["Mesh"])
+
+    # ---- radius per style -------------------------------------------------
+    fr = b.frame("Radius per style")
+    is_sf = b.compare_int(gi["Style"], STYLE_SPACE_FILLING, -1600, 80, fr,
+                          "Space-Filling?")
+    is_lic = b.compare_int(gi["Style"], STYLE_LICORICE, -1600, -100, fr,
+                           "Licorice?")
+    covalent = b.named("AtomRadius", 'FLOAT', -1400, 80, fr)
+    vdw = b.named("VdWRadius", 'FLOAT', -1400, -80, fr)
+    pick = b.switch('FLOAT', -1180, 40, fr, "Covalent / vdW")
+    b.link(is_sf.outputs["Result"], pick.inputs["Switch"])
+    b.link(covalent.outputs["Attribute"], _socket(pick, "False", {'VALUE'}))
+    b.link(vdw.outputs["Attribute"], _socket(pick, "True", {'VALUE'}))
+    scaled = b.math('MULTIPLY', -1000, 40, fr, "x Atom Scale")
+    b.link(_socket(pick, "Output", output=True), scaled.inputs[0])
+    b.link(gi["Atom Scale"], scaled.inputs[1])
+    radius = b.switch('FLOAT', -820, -20, fr, "Licorice: Bond Radius")
+    b.link(is_lic.outputs["Result"], radius.inputs["Switch"])
+    b.link(scaled.outputs["Value"], _socket(radius, "False", {'VALUE'}))
+    b.link(gi["Bond Radius"], _socket(radius, "True", {'VALUE'}))
+
+    # ---- orientation -----------------------------------------------------
+    fr = b.frame("Orientation (align +Z to a vector attribute)")
+    vector = b.node("GeometryNodeInputNamedAttribute", -1180, -320, fr,
+                    label="Vector Attribute", data_type='FLOAT_VECTOR')
+    b.link(gi["Vector Attribute"], vector.inputs["Name"])
+    align = b.node("FunctionNodeAlignRotationToVector", -960, -320, fr,
+                   axis='Z')
+    b.link(gi["Align to Vector"], _socket(align, "Factor"))
+    b.link(vector.outputs["Attribute"], _socket(align, "Vector"))
+
+    # ---- instancing ------------------------------------------------------
+    fr = b.frame("Instance one template per element", "atoms")
+    elem_index = b.named("IndexOfElement", 'INT', -220, 640, fr)
+    instance = b.node("GeometryNodeInstanceOnPoints", 20, 820, fr)
+    instance.inputs["Pick Instance"].default_value = True
+    b.link(points.outputs["Points"], instance.inputs["Points"])
+    b.link(gi["Templates"], instance.inputs["Instance"])
+    b.link(elem_index.outputs["Attribute"],
+           instance.inputs["Instance Index"])
+    b.link(_socket(radius, "Output", output=True), instance.inputs["Scale"])
+    b.link(align.outputs["Rotation"], instance.inputs["Rotation"])
+    # No Set Material on purpose: the sphere templates carry the atom
+    # material, and swapped-in objects keep their own materials.
+
+    # ---- random variation --------------------------------------------------
+    fr = b.frame("Random variation (rotation, scale jitter)")
+    rot_max = b.node("ShaderNodeVectorMath", -260, 300, fr,
+                     label="Max Angle", operation='SCALE')
+    rot_max.inputs[0].default_value = (3.14159, 3.14159, 3.14159)
+    b.link(gi["Random Rotation"], _socket(rot_max, "Scale"))
+    rot_min = b.node("ShaderNodeVectorMath", -260, 140, fr,
+                     label="Min Angle", operation='SCALE')
+    b.link(rot_max.outputs["Vector"], rot_min.inputs[0])
+    _socket(rot_min, "Scale").default_value = -1.0
+    rand_rot = b.node("FunctionNodeRandomValue", -60, 260, fr,
+                      label="Random Rotation", data_type='FLOAT_VECTOR')
+    b.link(rot_min.outputs["Vector"], _socket(rand_rot, "Min", {'VECTOR'}))
+    b.link(rot_max.outputs["Vector"], _socket(rand_rot, "Max", {'VECTOR'}))
+    b.link(gi["Seed"], _socket(rand_rot, "Seed"))
+
+    seed2 = b.math('ADD', -260, -40, fr, "Seed + 1", b=1.0)
+    b.link(gi["Seed"], seed2.inputs[0])
+    rand_scale = b.node("FunctionNodeRandomValue", -60, -40, fr,
+                        label="Random Scale", data_type='FLOAT')
+    _socket(rand_scale, "Min", {'VALUE'}).default_value = -1.0
+    _socket(rand_scale, "Max", {'VALUE'}).default_value = 1.0
+    b.link(seed2.outputs["Value"], _socket(rand_scale, "Seed"))
+    jitter = b.math('MULTIPLY', 140, -40, fr, "x Scale Jitter")
+    b.link(_socket(rand_scale, "Value", {'VALUE'}, output=True),
+           jitter.inputs[0])
+    b.link(gi["Scale Jitter"], jitter.inputs[1])
+    jitter1 = b.math('ADD', 320, -40, fr, "1 + Jitter", b=1.0)
+    b.link(jitter.outputs["Value"], jitter1.inputs[0])
+
+    fr = b.frame("Apply variation", "atoms")
+    rotate = b.node("GeometryNodeRotateInstances", 280, 820, fr)
+    b.link(instance.outputs["Instances"], rotate.inputs["Instances"])
+    b.link(_socket(rand_rot, "Value", {'VECTOR'}, output=True),
+           rotate.inputs["Rotation"])
+    scale = b.node("GeometryNodeScaleInstances", 500, 820, fr)
+    b.link(rotate.outputs["Instances"], scale.inputs["Instances"])
+    b.link(jitter1.outputs["Value"], scale.inputs["Scale"])
+
+    # ---- show / hide -----------------------------------------------------
+    fr = b.frame("Shown unless Show Atoms is off or style is Wireframe")
+    is_wire = b.compare_int(gi["Style"], STYLE_WIREFRAME, 780, 560, fr,
+                            "Wireframe?")
+    not_wire = b.boolean('NOT', 960, 560, fr)
+    b.link(is_wire.outputs["Result"], not_wire.inputs[0])
+    visible = b.boolean('AND', 1120, 600, fr, "Atoms Visible")
+    b.link(gi["Show Atoms"], visible.inputs[0])
+    b.link(not_wire.outputs["Boolean"], visible.inputs[1])
+    out = b.switch('GEOMETRY', 1300, 820, fr, "Show Atoms")
+    b.link(visible.outputs["Boolean"], out.inputs["Switch"])
+    b.link(scale.outputs["Instances"], _socket(out, "True", {'GEOMETRY'}))
+    b.link(_socket(out, "Output", output=True), go["Atoms"])
+    _tidy(ng)
+    _auto_layout(ng, [
+        ["Which atoms are drawn", "Radius per style",
+         "Orientation (align +Z to a vector attribute)"],
+        ["Instance one template per element",
+         "Random variation (rotation, scale jitter)"],
+        ["Apply variation"],
+        ["Shown unless Show Atoms is off or style is Wireframe"],
+    ])
+
+
+# ---------------------------------------------------------------------------
+# Shared group: XYZ Bonds
+# ---------------------------------------------------------------------------
+
+def _build_bonds(ng):
+    ng.description = "Bond tubes along the mesh edges between visible atoms"
+    _add_socket(ng, "Geometry", 'NodeSocketGeometry')
+    _add_socket(ng, "Style", 'NodeSocketInt', default=0, minimum=0,
+                maximum=3)
+    _add_socket(ng, "Bond Radius", 'NodeSocketFloat', default=0.1,
+                minimum=0.0)
+    _add_socket(ng, "Show Bonds", 'NodeSocketBool', default=True)
+    _add_socket(ng, "Show Ghost Atoms", 'NodeSocketBool', default=True)
+    _add_socket(ng, "Material", 'NodeSocketMaterial')
+    _add_socket(ng, "Resolution", 'NodeSocketInt', default=32, minimum=3,
+                maximum=256)
+    _add_socket(ng, "Wireframe Scale", 'NodeSocketFloat', default=0.35,
+                minimum=0.0, maximum=1.0)
+    _add_socket(ng, "Bonds", 'NodeSocketGeometry', in_out='OUTPUT')
+
+    b = _Builder(ng)
+    gi, go = _io(b, -1500, 1100)
+    hidden_group = _shared_group(GROUP_HIDDEN, _build_hidden)
+
+    fr = b.frame("Drop bonds touching hidden atoms")
+    hidden = _group_node(b, hidden_group, -1250, 120, fr, "Hidden")
+    b.link(gi["Show Ghost Atoms"], hidden.inputs["Show Ghost Atoms"])
+    # Evaluated on edges, so Hidden is the mean of the two end atoms.
+    hide = b.math('GREATER_THAN', -1050, 120, fr, "Either End Hidden",
+                  b=0.25)
+    b.link(hidden.outputs["Hidden"], hide.inputs[0])
+    delete = b.node("GeometryNodeDeleteGeometry", -850, 300, fr,
+                    label="Delete Hidden Bonds", domain='EDGE')
+    b.link(gi["Geometry"], delete.inputs["Geometry"])
+    b.link(hide.outputs["Value"], delete.inputs["Selection"])
+
+    fr = b.frame("Tube radius per style")
+    is_wire = b.compare_int(gi["Style"], STYLE_WIREFRAME, -1050, -200, fr,
+                            "Wireframe?")
+    thin = b.math('MULTIPLY', -1050, -380, fr, "x Wireframe Scale")
+    b.link(gi["Bond Radius"], thin.inputs[0])
+    b.link(gi["Wireframe Scale"], thin.inputs[1])
+    radius = b.switch('FLOAT', -850, -260, fr, "Radius")
+    b.link(is_wire.outputs["Result"], radius.inputs["Switch"])
+    b.link(gi["Bond Radius"], _socket(radius, "False", {'VALUE'}))
+    b.link(thin.outputs["Value"], _socket(radius, "True", {'VALUE'}))
+
+    fr = b.frame("Bond tubes", "bonds")
+    to_curve = b.node("GeometryNodeMeshToCurve", -600, 300, fr)
+    b.link(delete.outputs["Geometry"], to_curve.inputs["Mesh"])
+    circle = b.node("GeometryNodeCurvePrimitiveCircle", -600, 60, fr,
+                    label="Profile")
+    b.link(gi["Resolution"], circle.inputs["Resolution"])
+    b.link(_socket(radius, "Output", output=True), circle.inputs["Radius"])
+    to_mesh = b.node("GeometryNodeCurveToMesh", -380, 300, fr)
+    to_mesh.inputs["Fill Caps"].default_value = True
+    b.link(to_curve.outputs["Curve"], to_mesh.inputs["Curve"])
+    b.link(circle.outputs["Curve"], to_mesh.inputs["Profile Curve"])
+    smooth = b.node("GeometryNodeSetShadeSmooth", -180, 300, fr)
+    b.link(to_mesh.outputs["Mesh"], smooth.inputs["Geometry"])
+    material = b.node("GeometryNodeSetMaterial", 20, 300, fr)
+    b.link(smooth.outputs["Geometry"], material.inputs["Geometry"])
+    b.link(gi["Material"], material.inputs["Material"])
+
+    fr = b.frame("Shown unless Show Bonds is off or style is Space-Filling")
+    is_sf = b.compare_int(gi["Style"], STYLE_SPACE_FILLING, 260, 100, fr,
+                          "Space-Filling?")
+    not_sf = b.boolean('NOT', 440, 100, fr)
+    b.link(is_sf.outputs["Result"], not_sf.inputs[0])
+    visible = b.boolean('AND', 600, 140, fr, "Bonds Visible")
+    b.link(gi["Show Bonds"], visible.inputs[0])
+    b.link(not_sf.outputs["Boolean"], visible.inputs[1])
+    out = b.switch('GEOMETRY', 800, 300, fr, "Show Bonds")
+    b.link(visible.outputs["Boolean"], out.inputs["Switch"])
+    b.link(material.outputs["Geometry"], _socket(out, "True", {'GEOMETRY'}))
+    b.link(_socket(out, "Output", output=True), go["Bonds"])
+    _tidy(ng)
+    _auto_layout(ng, [
+        ["Drop bonds touching hidden atoms", "Tube radius per style"],
+        ["Bond tubes"],
+        ["Shown unless Show Bonds is off or style is Space-Filling"],
+    ])
+
+
+# ---------------------------------------------------------------------------
+# Per-molecule tree
+# ---------------------------------------------------------------------------
+
+def _molecule_interface(ng, atom_scale, bond_radius):
+    """Modifier inputs, grouped into collapsible panels. Returns
+    (name -> identifier, name -> default)."""
+    ids, defaults = {}, {}
+
+    def add(name, socket_type, default, parent, **kw):
+        sock = _add_socket(ng, name, socket_type, default=default,
+                           parent=parent, **kw)
+        ids[name] = sock.identifier
+        defaults[name] = default
+
+    iface = ng.interface
+    _add_socket(ng, "Geometry", 'NodeSocketGeometry')
+    _add_socket(ng, "Geometry", 'NodeSocketGeometry', in_out='OUTPUT')
+
+    p = iface.new_panel("Style")
+    add("Style", 'NodeSocketInt', STYLE_BALL_AND_STICK, p, minimum=0,
+        maximum=3, description="0 Ball-and-Stick, 1 Space-Filling, "
+                               "2 Licorice, 3 Wireframe")
+    add("Atom Scale", 'NodeSocketFloat', atom_scale, p, minimum=0.0,
+        description="Sphere radius as a fraction of the element radius")
+    add("Bond Radius", 'NodeSocketFloat', bond_radius, p, minimum=0.0,
+        description="Radius of the bond cylinders (Angstrom)")
+
+    p = iface.new_panel("Visibility")
+    add("Show Atoms", 'NodeSocketBool', True, p,
+        description="Display atom spheres")
+    add("Show Bonds", 'NodeSocketBool', True, p, description="Display bonds")
+    add("Show Ghost Atoms", 'NodeSocketBool', True, p,
+        description="Display periodic-image atoms at cell boundaries")
+
+    p = iface.new_panel("Color", default_closed=True)
+    add("Color by Attribute", 'NodeSocketBool', False, p,
+        description="Colour atoms and bonds through the Color Ramp in the "
+                    "'Color by Attribute' frame instead of by element")
+    add("Color Attribute", 'NodeSocketString', "AtomicNumber", p,
+        description="Scalar point attribute to colour by (charge, "
+                    "AtomicNumber, ...)")
+    add("Auto Range", 'NodeSocketBool', True, p,
+        description="Map the attribute's own min..max onto the ramp")
+    add("Color Min", 'NodeSocketFloat', 0.0, p,
+        description="Value at the left end of the ramp (Auto Range off)")
+    add("Color Max", 'NodeSocketFloat', 1.0, p,
+        description="Value at the right end of the ramp (Auto Range off)")
+
+    p = iface.new_panel("Bonds", default_closed=True)
+    add("Bond Resolution", 'NodeSocketInt', 32, p, minimum=3, maximum=256,
+        description="Segments around each bond tube")
+    add("Wireframe Bond Scale", 'NodeSocketFloat', 0.35, p, minimum=0.0,
+        maximum=1.0, description="Bond radius factor in Wireframe style")
+
+    p = iface.new_panel("Instances", default_closed=True)
+    add("Random Rotation", 'NodeSocketFloat', 0.0, p, minimum=0.0,
+        maximum=1.0,
+        description="Random per-instance rotation (0 = none, 1 = fully "
+                    "random)")
+    add("Scale Jitter", 'NodeSocketFloat', 0.0, p, minimum=0.0, maximum=1.0,
+        description="Random per-instance scale variation")
+    add("Seed", 'NodeSocketInt', 0, p,
+        description="Random seed for rotation/scale variation")
+    add("Align to Vector", 'NodeSocketBool', False, p,
+        description="Align instance +Z to the vector attribute below")
+    add("Vector Attribute", 'NodeSocketString', "BondDir", p,
+        description="Per-point vector attribute used for alignment "
+                    "(e.g. BondDir, forces)")
+
+    p = iface.new_panel("Animation", default_closed=True)
+    add("Dynamic Bonds", 'NodeSocketBool', False, p,
+        description="Hide bonds longer than their per-edge 'BondCutoff' "
+                    "at the current frame (animated trajectories)")
+    return ids, defaults
+
+
 def create_molecule_geometry_nodes(obj, atom_material, bond_material,
                                    atom_collection, group_name,
-                                   atom_scale=0.7, bond_radius=0.1):
-    """Build the full atoms + bonds Geometry Nodes tree on ``obj``."""
+                                   atom_scale=0.7, bond_radius=0.1,
+                                   colormap='VIRIDIS'):
+    """Build the molecule's Geometry Nodes tree and modifier on ``obj``."""
     assert obj.type == 'MESH'
 
     ng = bpy.data.node_groups.new(group_name, 'GeometryNodeTree')
     ng["xyz_molecule_tree"] = True
-
-    iface = ng.interface
-    socket_ids = {}
-    socket_defaults = {}
-
-    def record(sock, default):
-        socket_ids[sock.name] = sock.identifier
-        socket_defaults[sock.name] = default
-        return sock
-
-    iface.new_socket("Geometry", in_out='INPUT',
-                     socket_type='NodeSocketGeometry')
-
-    sock = iface.new_socket("Style", in_out='INPUT',
-                            socket_type='NodeSocketInt',
-                            description=("0 Ball-and-Stick, 1 Space-"
-                                         "Filling, 2 Licorice, 3 Wireframe"))
-    sock.default_value = STYLE_BALL_AND_STICK
-    sock.min_value = 0
-    sock.max_value = 3
-    record(sock, STYLE_BALL_AND_STICK)
-
-    record(_new_float_input(iface, "Atom Scale", atom_scale, 0.0,
-                            description="Sphere radius as a fraction of "
-                                        "the element radius"),
-           atom_scale)
-    record(_new_float_input(iface, "Bond Radius", bond_radius, 0.0,
-                            description="Radius of the bond cylinders "
-                                        "(Angstrom)"),
-           bond_radius)
-
-    for name, default, desc in (
-        ("Show Atoms", True, "Display atom spheres"),
-        ("Show Bonds", True, "Display bonds"),
-        ("Show Ghost Atoms", True,
-         "Display periodic-image atoms at cell boundaries"),
-    ):
-        sock = iface.new_socket(name, in_out='INPUT',
-                                socket_type='NodeSocketBool',
-                                description=desc)
-        sock.default_value = default
-        record(sock, default)
-
-    record(_new_float_input(iface, "Random Rotation", 0.0, 0.0, 1.0,
-                            description="Random per-instance rotation "
-                                        "(0 = none, 1 = fully random)"),
-           0.0)
-    record(_new_float_input(iface, "Scale Jitter", 0.0, 0.0, 1.0,
-                            description="Random per-instance scale "
-                                        "variation"),
-           0.0)
-    sock = iface.new_socket("Seed", in_out='INPUT',
-                            socket_type='NodeSocketInt',
-                            description="Random seed for rotation/scale "
-                                        "variation")
-    sock.default_value = 0
-    record(sock, 0)
-
-    sock = iface.new_socket("Align to Vector", in_out='INPUT',
-                            socket_type='NodeSocketBool',
-                            description="Align instance +Z to the vector "
-                                        "attribute below")
-    sock.default_value = False
-    record(sock, False)
-    sock = iface.new_socket("Vector Attribute", in_out='INPUT',
-                            socket_type='NodeSocketString',
-                            description="Per-point vector attribute used "
-                                        "for alignment (e.g. BondDir, "
-                                        "forces)")
-    sock.default_value = "BondDir"
-    record(sock, "BondDir")
-
-    sock = iface.new_socket("Dynamic Bonds", in_out='INPUT',
-                            socket_type='NodeSocketBool',
-                            description="Hide bonds longer than their "
-                                        "per-edge 'BondCutoff' at the "
-                                        "current frame (animated "
-                                        "trajectories)")
-    sock.default_value = False
-    record(sock, False)
-
-    iface.new_socket("Geometry", in_out='OUTPUT',
-                     socket_type='NodeSocketGeometry')
-
-    ng[SOCKET_ID_KEY] = json.dumps(socket_ids)
-    ng[SOCKET_DEFAULT_KEY] = json.dumps(socket_defaults)
-
-    nodes = ng.nodes
-    links = ng.links
-    nodes.clear()
-
-    group_in = nodes.new("NodeGroupInput")
-    group_in.location = (-2200, 0)
-    group_out = nodes.new("NodeGroupOutput")
-    group_out.location = (1700, 0)
-
-    def gi(name):
-        return group_in.outputs[name]
-
-    # ---- dynamic bonds (trajectories) -----------------------------------
-    # A trajectory's mesh carries the union of the bonds found in any
-    # frame. With "Dynamic Bonds" on, every edge whose current length
-    # exceeds its own 'BondCutoff' (r_i + r_j) x scale is dropped, so
-    # bonds form and break at the right frame. Vertices are kept.
-    edge_verts = nodes.new("GeometryNodeInputMeshEdgeVertices")
-    edge_verts.location = (-2000, 1100)
-
-    edge_length = nodes.new("ShaderNodeVectorMath")
-    edge_length.operation = 'DISTANCE'
-    edge_length.location = (-1800, 1100)
-    links.new(edge_verts.outputs["Position 1"], edge_length.inputs[0])
-    links.new(edge_verts.outputs["Position 2"], edge_length.inputs[1])
-
-    attr_cutoff = nodes.new("GeometryNodeInputNamedAttribute")
-    attr_cutoff.location = (-1800, 940)
-    attr_cutoff.data_type = 'FLOAT'
-    attr_cutoff.inputs["Name"].default_value = "BondCutoff"
-
-    too_long = nodes.new("FunctionNodeCompare")
-    too_long.data_type = 'FLOAT'
-    too_long.operation = 'GREATER_THAN'
-    too_long.location = (-1600, 1040)
-    links.new(_socket(edge_length, "Value", output=True),
-              _socket(too_long, "A", {'VALUE'}))
-    links.new(attr_cutoff.outputs["Attribute"],
-              _socket(too_long, "B", {'VALUE'}))
-
-    drop_edge = nodes.new("FunctionNodeBooleanMath")
-    drop_edge.operation = 'AND'
-    drop_edge.location = (-1420, 1040)
-    links.new(gi("Dynamic Bonds"), drop_edge.inputs[0])
-    links.new(too_long.outputs["Result"], drop_edge.inputs[1])
-
-    del_long = nodes.new("GeometryNodeDeleteGeometry")
-    del_long.location = (-1240, 1040)
-    del_long.domain = 'EDGE'
-    del_long.mode = 'EDGE_FACE'          # keep the vertices (atoms)
-    links.new(gi("Geometry"), del_long.inputs["Geometry"])
-    links.new(drop_edge.outputs["Boolean"], del_long.inputs["Selection"])
-    source_geometry = del_long.outputs["Geometry"]
-
-    # A ghost atom is only there to terminate a periodic bond: once that
-    # bond is gone (dynamic mode), hide the ghost too.
-    neighbors = nodes.new("GeometryNodeInputMeshVertexNeighbors")
-    neighbors.location = (-1600, 860)
-
-    no_bonds = nodes.new("FunctionNodeCompare")
-    no_bonds.data_type = 'INT'
-    no_bonds.operation = 'EQUAL'
-    no_bonds.location = (-1420, 860)
-    links.new(neighbors.outputs["Vertex Count"],
-              _socket(no_bonds, "A", {'INT'}))
-    _socket(no_bonds, "B", {'INT'}).default_value = 0
-
-    # ---- shared "hidden" field ------------------------------------------
-    # hidden = max(ElementHidden, IsGhost * (1 - ShowGhostAtoms))
-    attr_hidden = nodes.new("GeometryNodeInputNamedAttribute")
-    attr_hidden.location = (-2000, 700)
-    attr_hidden.data_type = 'FLOAT'
-    attr_hidden.inputs["Name"].default_value = "ElementHidden"
-
-    attr_ghost = nodes.new("GeometryNodeInputNamedAttribute")
-    attr_ghost.location = (-2000, 520)
-    attr_ghost.data_type = 'FLOAT'
-    attr_ghost.inputs["Name"].default_value = "IsGhost"
-
-    ghosts_off = nodes.new("ShaderNodeMath")
-    ghosts_off.operation = 'SUBTRACT'
-    ghosts_off.location = (-1800, 560)
-    ghosts_off.inputs[0].default_value = 1.0
-    links.new(gi("Show Ghost Atoms"), ghosts_off.inputs[1])
-
-    ghost_hidden = nodes.new("ShaderNodeMath")
-    ghost_hidden.operation = 'MULTIPLY'
-    ghost_hidden.location = (-1620, 560)
-    links.new(attr_ghost.outputs["Attribute"], ghost_hidden.inputs[0])
-    links.new(ghosts_off.outputs["Value"], ghost_hidden.inputs[1])
-
-    hidden = nodes.new("ShaderNodeMath")
-    hidden.operation = 'MAXIMUM'
-    hidden.location = (-1440, 640)
-    links.new(attr_hidden.outputs["Attribute"], hidden.inputs[0])
-    links.new(ghost_hidden.outputs["Value"], hidden.inputs[1])
-
-    hide_point = nodes.new("ShaderNodeMath")   # point domain: > 0.5
-    hide_point.operation = 'GREATER_THAN'
-    hide_point.location = (-1260, 700)
-    hide_point.inputs[1].default_value = 0.5
-    links.new(hidden.outputs["Value"], hide_point.inputs[0])
-
-    hide_edge = nodes.new("ShaderNodeMath")    # edge domain: avg > 0.25
-    hide_edge.operation = 'GREATER_THAN'
-    hide_edge.location = (-1260, 520)
-    hide_edge.inputs[1].default_value = 0.25
-    links.new(hidden.outputs["Value"], hide_edge.inputs[0])
-
-    # ---- style comparisons ----------------------------------------------
-    def style_equals(value, location):
-        cmp = nodes.new("FunctionNodeCompare")
-        cmp.data_type = 'INT'
-        cmp.operation = 'EQUAL'
-        cmp.location = location
-        links.new(gi("Style"), _socket(cmp, "A", {'INT'}))
-        _socket(cmp, "B", {'INT'}).default_value = value
-        return cmp
-
-    is_sf = style_equals(STYLE_SPACE_FILLING, (-2000, 200))
-    is_lic = style_equals(STYLE_LICORICE, (-2000, 40))
-    is_wire = style_equals(STYLE_WIREFRAME, (-2000, -120))
-
-    # =====================================================================
-    # Atom branch
-    # =====================================================================
-    # orphan ghost = Dynamic Bonds AND no remaining bond AND IsGhost
-    orphan_a = nodes.new("FunctionNodeBooleanMath")
-    orphan_a.operation = 'AND'
-    orphan_a.location = (-1240, 860)
-    links.new(gi("Dynamic Bonds"), orphan_a.inputs[0])
-    links.new(no_bonds.outputs["Result"], orphan_a.inputs[1])
-
-    orphan_ghost = nodes.new("FunctionNodeBooleanMath")
-    orphan_ghost.operation = 'AND'
-    orphan_ghost.location = (-1240, 760)
-    links.new(orphan_a.outputs["Boolean"], orphan_ghost.inputs[0])
-    links.new(attr_ghost.outputs["Attribute"], orphan_ghost.inputs[1])
-
-    point_hidden = nodes.new("FunctionNodeBooleanMath")
-    point_hidden.operation = 'OR'
-    point_hidden.location = (-1100, 700)
-    links.new(hide_point.outputs["Value"], point_hidden.inputs[0])
-    links.new(orphan_ghost.outputs["Boolean"], point_hidden.inputs[1])
-
-    del_hidden_pts = nodes.new("GeometryNodeDeleteGeometry")
-    del_hidden_pts.location = (-1050, 300)
-    del_hidden_pts.domain = 'POINT'
-    links.new(source_geometry, del_hidden_pts.inputs["Geometry"])
-    links.new(point_hidden.outputs["Boolean"],
-              del_hidden_pts.inputs["Selection"])
-
-    mesh_to_points = nodes.new("GeometryNodeMeshToPoints")
-    mesh_to_points.location = (-850, 300)
-    links.new(del_hidden_pts.outputs["Geometry"],
-              mesh_to_points.inputs["Mesh"])
-
-    coll_info = nodes.new("GeometryNodeCollectionInfo")
-    coll_info.location = (-650, 480)
-    coll_info.inputs["Collection"].default_value = atom_collection
-    coll_info.inputs["Separate Children"].default_value = True
-    coll_info.inputs["Reset Children"].default_value = True
-
-    elem_index = nodes.new("GeometryNodeInputNamedAttribute")
-    elem_index.location = (-850, 120)
-    elem_index.data_type = 'INT'
-    elem_index.inputs["Name"].default_value = "IndexOfElement"
-
-    # ---- per-point radius, per style ------------------------------------
-    attr_radius = nodes.new("GeometryNodeInputNamedAttribute")
-    attr_radius.location = (-1700, -50)
-    attr_radius.data_type = 'FLOAT'
-    attr_radius.inputs["Name"].default_value = "AtomRadius"
-
-    attr_vdw = nodes.new("GeometryNodeInputNamedAttribute")
-    attr_vdw.location = (-1700, -220)
-    attr_vdw.data_type = 'FLOAT'
-    attr_vdw.inputs["Name"].default_value = "VdWRadius"
-
-    pick_radius = nodes.new("GeometryNodeSwitch")   # covalent vs vdW
-    pick_radius.input_type = 'FLOAT'
-    pick_radius.location = (-1500, -120)
-    links.new(is_sf.outputs["Result"], pick_radius.inputs["Switch"])
-    links.new(attr_radius.outputs["Attribute"],
-              _socket(pick_radius, "False", {'VALUE'}))
-    links.new(attr_vdw.outputs["Attribute"],
-              _socket(pick_radius, "True", {'VALUE'}))
-
-    scaled_radius = nodes.new("ShaderNodeMath")
-    scaled_radius.operation = 'MULTIPLY'
-    scaled_radius.location = (-1320, -120)
-    links.new(_socket(pick_radius, "Output", output=True),
-              scaled_radius.inputs[0])
-    links.new(gi("Atom Scale"), scaled_radius.inputs[1])
-
-    licorice_radius = nodes.new("GeometryNodeSwitch")  # licorice: bond size
-    licorice_radius.input_type = 'FLOAT'
-    licorice_radius.location = (-1140, -120)
-    links.new(is_lic.outputs["Result"], licorice_radius.inputs["Switch"])
-    links.new(scaled_radius.outputs["Value"],
-              _socket(licorice_radius, "False", {'VALUE'}))
-    links.new(gi("Bond Radius"),
-              _socket(licorice_radius, "True", {'VALUE'}))
-
-    # ---- alignment rotation ---------------------------------------------
-    attr_vector = nodes.new("GeometryNodeInputNamedAttribute")
-    attr_vector.location = (-850, -300)
-    attr_vector.data_type = 'FLOAT_VECTOR'
-    links.new(gi("Vector Attribute"), attr_vector.inputs["Name"])
-
-    align = ng.nodes.new("FunctionNodeAlignRotationToVector")
-    align.location = (-650, -300)
-    align.axis = 'Z'
-    links.new(gi("Align to Vector"), _socket(align, "Factor"))
-    links.new(attr_vector.outputs["Attribute"], _socket(align, "Vector"))
-
-    instance = nodes.new("GeometryNodeInstanceOnPoints")
-    instance.location = (-380, 300)
-    instance.inputs["Pick Instance"].default_value = True
-    links.new(mesh_to_points.outputs["Points"], instance.inputs["Points"])
-    links.new(coll_info.outputs["Instances"], instance.inputs["Instance"])
-    links.new(elem_index.outputs["Attribute"],
-              instance.inputs["Instance Index"])
-    links.new(_socket(licorice_radius, "Output", output=True),
-              instance.inputs["Scale"])
-    links.new(align.outputs["Rotation"], instance.inputs["Rotation"])
-
-    # ---- per-instance variation -----------------------------------------
-    rot_amount = nodes.new("ShaderNodeVectorMath")
-    rot_amount.operation = 'SCALE'
-    rot_amount.location = (-560, 0)
-    rot_amount.inputs[0].default_value = (3.14159, 3.14159, 3.14159)
-    links.new(gi("Random Rotation"), _socket(rot_amount, "Scale"))
-
-    rot_amount_neg = nodes.new("ShaderNodeVectorMath")
-    rot_amount_neg.operation = 'SCALE'
-    rot_amount_neg.location = (-560, -160)
-    links.new(rot_amount.outputs["Vector"], rot_amount_neg.inputs[0])
-    _socket(rot_amount_neg, "Scale").default_value = -1.0
-
-    rand_rot = nodes.new("FunctionNodeRandomValue")
-    rand_rot.data_type = 'FLOAT_VECTOR'
-    rand_rot.location = (-380, 0)
-    links.new(rot_amount_neg.outputs["Vector"],
-              _socket(rand_rot, "Min", {'VECTOR'}))
-    links.new(rot_amount.outputs["Vector"],
-              _socket(rand_rot, "Max", {'VECTOR'}))
-    links.new(gi("Seed"), _socket(rand_rot, "Seed"))
-
-    rotate_instances = nodes.new("GeometryNodeRotateInstances")
-    rotate_instances.location = (-160, 300)
-    links.new(instance.outputs["Instances"],
-              rotate_instances.inputs["Instances"])
-    links.new(_socket(rand_rot, "Value", {'VECTOR'}, output=True),
-              rotate_instances.inputs["Rotation"])
-
-    seed_plus_one = nodes.new("ShaderNodeMath")
-    seed_plus_one.operation = 'ADD'
-    seed_plus_one.location = (-560, -330)
-    seed_plus_one.inputs[1].default_value = 1.0
-    links.new(gi("Seed"), seed_plus_one.inputs[0])
-
-    rand_scale = nodes.new("FunctionNodeRandomValue")
-    rand_scale.data_type = 'FLOAT'
-    rand_scale.location = (-380, -330)
-    _socket(rand_scale, "Min", {'VALUE'}).default_value = -1.0
-    _socket(rand_scale, "Max", {'VALUE'}).default_value = 1.0
-    links.new(seed_plus_one.outputs["Value"], _socket(rand_scale, "Seed"))
-
-    jitter = nodes.new("ShaderNodeMath")
-    jitter.operation = 'MULTIPLY'
-    jitter.location = (-200, -330)
-    links.new(_socket(rand_scale, "Value", {'VALUE'}, output=True),
-              jitter.inputs[0])
-    links.new(gi("Scale Jitter"), jitter.inputs[1])
-
-    jitter_scale = nodes.new("ShaderNodeMath")
-    jitter_scale.operation = 'ADD'
-    jitter_scale.location = (-20, -330)
-    jitter_scale.inputs[1].default_value = 1.0
-    links.new(jitter.outputs["Value"], jitter_scale.inputs[0])
-
-    scale_instances = nodes.new("GeometryNodeScaleInstances")
-    scale_instances.location = (60, 300)
-    links.new(rotate_instances.outputs["Instances"],
-              scale_instances.inputs["Instances"])
-    links.new(jitter_scale.outputs["Value"],
-              scale_instances.inputs["Scale"])
-
-    # NOTE: no Set Material here on purpose. The sphere templates carry
-    # the per-element atom material on their mesh, and swapped-in objects
-    # (cats, trees, ...) keep their own materials this way.
-
-    # atoms visible = Show Atoms AND NOT wireframe
-    not_wire = nodes.new("FunctionNodeBooleanMath")
-    not_wire.operation = 'NOT'
-    not_wire.location = (280, 120)
-    links.new(is_wire.outputs["Result"], not_wire.inputs[0])
-
-    atoms_visible = nodes.new("FunctionNodeBooleanMath")
-    atoms_visible.operation = 'AND'
-    atoms_visible.location = (460, 120)
-    links.new(gi("Show Atoms"), atoms_visible.inputs[0])
-    links.new(not_wire.outputs["Boolean"], atoms_visible.inputs[1])
-
-    atom_switch = nodes.new("GeometryNodeSwitch")
-    atom_switch.input_type = 'GEOMETRY'
-    atom_switch.location = (640, 300)
-    links.new(atoms_visible.outputs["Boolean"],
-              atom_switch.inputs["Switch"])
-    links.new(scale_instances.outputs["Instances"],
-              _socket(atom_switch, "True", {'GEOMETRY'}))
-
-    # =====================================================================
-    # Bond branch
-    # =====================================================================
-    del_hidden_edges = nodes.new("GeometryNodeDeleteGeometry")
-    del_hidden_edges.location = (-1050, -520)
-    del_hidden_edges.domain = 'EDGE'
-    links.new(source_geometry, del_hidden_edges.inputs["Geometry"])
-    links.new(hide_edge.outputs["Value"],
-              del_hidden_edges.inputs["Selection"])
-
-    mesh_to_curve = nodes.new("GeometryNodeMeshToCurve")
-    mesh_to_curve.location = (-850, -520)
-    links.new(del_hidden_edges.outputs["Geometry"],
-              mesh_to_curve.inputs["Mesh"])
-
-    # wireframe bonds are thinner
-    wire_radius = nodes.new("ShaderNodeMath")
-    wire_radius.operation = 'MULTIPLY'
-    wire_radius.location = (-850, -740)
-    wire_radius.inputs[1].default_value = 0.35
-    links.new(gi("Bond Radius"), wire_radius.inputs[0])
-
-    bond_radius_final = nodes.new("GeometryNodeSwitch")
-    bond_radius_final.input_type = 'FLOAT'
-    bond_radius_final.location = (-670, -740)
-    links.new(is_wire.outputs["Result"],
-              bond_radius_final.inputs["Switch"])
-    links.new(gi("Bond Radius"),
-              _socket(bond_radius_final, "False", {'VALUE'}))
-    links.new(wire_radius.outputs["Value"],
-              _socket(bond_radius_final, "True", {'VALUE'}))
-
-    circle = nodes.new("GeometryNodeCurvePrimitiveCircle")
-    circle.location = (-480, -740)
-    links.new(_socket(bond_radius_final, "Output", output=True),
-              circle.inputs["Radius"])
-
-    curve_to_mesh = nodes.new("GeometryNodeCurveToMesh")
-    curve_to_mesh.location = (-380, -520)
-    curve_to_mesh.inputs["Fill Caps"].default_value = True
-    links.new(mesh_to_curve.outputs["Curve"],
-              curve_to_mesh.inputs["Curve"])
-    links.new(circle.outputs["Curve"],
-              curve_to_mesh.inputs["Profile Curve"])
-
-    smooth = nodes.new("GeometryNodeSetShadeSmooth")
-    smooth.location = (-160, -520)
-    links.new(curve_to_mesh.outputs["Mesh"], smooth.inputs["Geometry"])
-
-    set_bond_material = nodes.new("GeometryNodeSetMaterial")
-    set_bond_material.location = (60, -520)
-    set_bond_material.inputs["Material"].default_value = bond_material
-    links.new(smooth.outputs["Geometry"],
-              set_bond_material.inputs["Geometry"])
-
-    # bonds visible = Show Bonds AND NOT space-filling
-    not_sf = nodes.new("FunctionNodeBooleanMath")
-    not_sf.operation = 'NOT'
-    not_sf.location = (280, -700)
-    links.new(is_sf.outputs["Result"], not_sf.inputs[0])
-
-    bonds_visible = nodes.new("FunctionNodeBooleanMath")
-    bonds_visible.operation = 'AND'
-    bonds_visible.location = (460, -700)
-    links.new(gi("Show Bonds"), bonds_visible.inputs[0])
-    links.new(not_sf.outputs["Boolean"], bonds_visible.inputs[1])
-
-    bond_switch = nodes.new("GeometryNodeSwitch")
-    bond_switch.input_type = 'GEOMETRY'
-    bond_switch.location = (640, -520)
-    links.new(bonds_visible.outputs["Boolean"],
-              bond_switch.inputs["Switch"])
-    links.new(set_bond_material.outputs["Geometry"],
-              _socket(bond_switch, "True", {'GEOMETRY'}))
-
-    # =====================================================================
-    # Join
-    # =====================================================================
-    join = nodes.new("GeometryNodeJoinGeometry")
-    join.location = (1100, 0)
-    links.new(_socket(atom_switch, "Output", output=True),
-              join.inputs["Geometry"])
-    links.new(_socket(bond_switch, "Output", output=True),
-              join.inputs["Geometry"])
-    links.new(join.outputs["Geometry"], group_out.inputs["Geometry"])
+    ids, defaults = _molecule_interface(ng, atom_scale, bond_radius)
+    ng[SOCKET_ID_KEY] = json.dumps(ids)
+    ng[SOCKET_DEFAULT_KEY] = json.dumps(defaults)
+
+    dyn_group = _shared_group(GROUP_DYNAMIC_BONDS, _build_dynamic_bonds)
+    atoms_group = _shared_group(GROUP_ATOMS, _build_atoms)
+    bonds_group = _shared_group(GROUP_BONDS, _build_bonds)
+
+    b = _Builder(ng)
+    gi, go = _io(b, -1800, 2000)
+
+    # ---- dynamic bonds ---------------------------------------------------
+    fr = b.frame("1  Dynamic bonds (trajectories)")
+    dyn = _group_node(b, dyn_group, -1500, 0, fr, "Dynamic Bonds")
+    b.link(gi["Geometry"], dyn.inputs["Geometry"])
+    b.link(gi["Dynamic Bonds"], dyn.inputs["Dynamic Bonds"])
+    geometry = dyn.outputs["Geometry"]
+
+    # ---- color by attribute ----------------------------------------------
+    fr = b.frame("2  Color by Attribute (edit the Colormap ramp freely)",
+                 "color")
+    value = b.node("GeometryNodeInputNamedAttribute", -950, -260, fr,
+                   label="Color Attribute", data_type='FLOAT')
+    b.link(gi["Color Attribute"], value.inputs["Name"])
+    stats = b.node("GeometryNodeAttributeStatistic", -750, -420, fr,
+                   label="Attribute Range", data_type='FLOAT',
+                   domain='POINT')
+    b.link(geometry, stats.inputs["Geometry"])
+    b.link(value.outputs["Attribute"], _socket(stats, "Attribute"))
+    lo = b.switch('FLOAT', -540, -360, fr, "Min (auto / manual)")
+    b.link(gi["Auto Range"], lo.inputs["Switch"])
+    b.link(gi["Color Min"], _socket(lo, "False", {'VALUE'}))
+    b.link(_socket(stats, "Min", output=True),
+           _socket(lo, "True", {'VALUE'}))
+    hi = b.switch('FLOAT', -540, -540, fr, "Max (auto / manual)")
+    b.link(gi["Auto Range"], hi.inputs["Switch"])
+    b.link(gi["Color Max"], _socket(hi, "False", {'VALUE'}))
+    b.link(_socket(stats, "Max", output=True),
+           _socket(hi, "True", {'VALUE'}))
+    normalise = b.node("ShaderNodeMapRange", -340, -260, fr,
+                       label="Normalise to 0..1", data_type='FLOAT',
+                       clamp=True)
+    b.link(value.outputs["Attribute"], _socket(normalise, "Value"))
+    b.link(_socket(lo, "Output", output=True),
+           _socket(normalise, "From Min", {'VALUE'}))
+    b.link(_socket(hi, "Output", output=True),
+           _socket(normalise, "From Max", {'VALUE'}))
+    # A constant attribute has no range: use the middle of the ramp.
+    flat = b.node("FunctionNodeCompare", -340, -500, fr,
+                  label="Constant?", data_type='FLOAT', operation='EQUAL')
+    b.link(_socket(lo, "Output", output=True),
+           _socket(flat, "A", {'VALUE'}))
+    b.link(_socket(hi, "Output", output=True),
+           _socket(flat, "B", {'VALUE'}))
+    _socket(flat, "Epsilon").default_value = 1e-12
+    factor = b.switch('FLOAT', -140, -340, fr, "Factor")
+    b.link(flat.outputs["Result"], factor.inputs["Switch"])
+    b.link(_socket(normalise, "Result", output=True),
+           _socket(factor, "False", {'VALUE'}))
+    _socket(factor, "True", {'VALUE'}).default_value = 0.5
+    ramp = b.node("ShaderNodeValToRGB", 60, -260, fr, label="Colormap",
+                  name=COLORMAP_NODE_NAME)
+    materials.set_ramp_colormap(ramp, colormap)
+    b.link(_socket(factor, "Output", output=True), ramp.inputs["Fac"])
+    store = b.node("GeometryNodeStoreNamedAttribute", 360, 0, fr,
+                   label="Store ElementColor", data_type='FLOAT_VECTOR',
+                   domain='POINT')
+    store.inputs["Name"].default_value = "ElementColor"
+    b.link(geometry, store.inputs["Geometry"])
+    b.link(ramp.outputs["Color"], _socket(store, "Value"))
+    use = b.switch('GEOMETRY', 580, 0, fr, "Element / Attribute Colors")
+    b.link(gi["Color by Attribute"], use.inputs["Switch"])
+    b.link(geometry, _socket(use, "False", {'GEOMETRY'}))
+    b.link(store.outputs["Geometry"], _socket(use, "True", {'GEOMETRY'}))
+    colored = _socket(use, "Output", output=True)
+
+    # ---- atoms -----------------------------------------------------------
+    fr = b.frame("3  Atoms", "atoms")
+    templates = b.node("GeometryNodeCollectionInfo", 1120, 420, fr,
+                       label="Atom Templates", name=TEMPLATES_NODE_NAME)
+    templates.inputs["Collection"].default_value = atom_collection
+    templates.inputs["Separate Children"].default_value = True
+    templates.inputs["Reset Children"].default_value = True
+    atoms = _group_node(b, atoms_group, 1380, 260, fr, "Atoms")
+    b.link(colored, atoms.inputs["Geometry"])
+    b.link(templates.outputs["Instances"], atoms.inputs["Templates"])
+    for name in ("Style", "Atom Scale", "Bond Radius", "Show Atoms",
+                 "Show Ghost Atoms", "Dynamic Bonds", "Random Rotation",
+                 "Scale Jitter", "Seed", "Align to Vector",
+                 "Vector Attribute"):
+        b.link(gi[name], atoms.inputs[name])
+
+    # ---- bonds -----------------------------------------------------------
+    fr = b.frame("4  Bonds", "bonds")
+    bonds = _group_node(b, bonds_group, 1380, -300, fr, "Bonds")
+    b.link(colored, bonds.inputs["Geometry"])
+    bonds.inputs["Material"].default_value = bond_material
+    for src, dst in (("Style", "Style"), ("Bond Radius", "Bond Radius"),
+                     ("Show Bonds", "Show Bonds"),
+                     ("Show Ghost Atoms", "Show Ghost Atoms"),
+                     ("Bond Resolution", "Resolution"),
+                     ("Wireframe Bond Scale", "Wireframe Scale")):
+        b.link(gi[src], bonds.inputs[dst])
+
+    join = b.node("GeometryNodeJoinGeometry", 1700, 0)
+    b.link(atoms.outputs["Atoms"], join.inputs["Geometry"])
+    b.link(bonds.outputs["Bonds"], join.inputs["Geometry"])
+    b.link(join.outputs["Geometry"], go["Geometry"])
+    _tidy(ng)
+    _auto_layout(ng, [
+        ["1  Dynamic bonds (trajectories)"],
+        ["2  Color by Attribute (edit the Colormap ramp freely)"],
+        ["3  Atoms", "4  Bonds"],
+    ])
 
     # Assign the finished group only now, so the modifier is seeded from
     # a complete interface, then push every default explicitly.
@@ -692,3 +988,15 @@ def create_molecule_geometry_nodes(obj, atom_material, bond_material,
     mod.node_group = ng
     push_interface_defaults(mod)
     return mod
+
+
+def needs_upgrade(mod):
+    """True for a tree made by add-on 2.2.0 or older (no colour stage)."""
+    return mod is not None and gn_input_identifier(
+        mod, "Color by Attribute") is None
+
+
+def find_colormap_node(mod):
+    if mod is None or mod.node_group is None:
+        return None
+    return mod.node_group.nodes.get(COLORMAP_NODE_NAME)

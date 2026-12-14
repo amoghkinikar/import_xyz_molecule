@@ -90,6 +90,23 @@ def point_values(obj, name, prop="value"):
     return vals
 
 
+def evaluated_bond_colors(obj):
+    """ElementColor values on the evaluated (realised) bond mesh."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    dg.update()
+    ev = obj.evaluated_get(dg)
+    mesh = ev.to_mesh()
+    try:
+        attr = mesh.attributes.get("ElementColor")
+        if attr is None:
+            return None
+        vals = [0.0] * (3 * len(attr.data))
+        attr.data.foreach_get("vector", vals)
+        return [round(v, 5) for v in vals]
+    finally:
+        ev.to_mesh_clear()
+
+
 def real_atom_count(obj):
     return sum(json.loads(obj.get(builder.PROP_COUNTS, "{}")).values())
 
@@ -159,18 +176,68 @@ def feature_checks(tmp):
     check("features: attribute stamp on selection",
           tag is not None and sum(tag) == 2.0 * len(sel), tag)
 
-    # color by attribute / by element
-    before = point_values(obj, "ElementColor", "vector")
+    # node tree organisation
+    tree = mod.node_group
+    frames = [n for n in tree.nodes if n.bl_idname == "NodeFrame"]
+    groups = {n.node_tree.name for n in tree.nodes
+              if n.bl_idname == "GeometryNodeGroup"}
+    check("nodes: top-level tree has labelled frames",
+          len(frames) >= 4 and all(f.label for f in frames), len(frames))
+    check("nodes: shared Atoms / Bonds / Dynamic Bonds groups used",
+          {nodes.GROUP_ATOMS, nodes.GROUP_BONDS,
+           nodes.GROUP_DYNAMIC_BONDS} <= groups, sorted(groups))
+    check("nodes: top-level tree is small",
+          len(tree.nodes) <= 30, len(tree.nodes))
+    unframed = [n.name for n in tree.nodes
+                if n.parent is None and n.bl_idname not in (
+                    "NodeFrame", "NodeGroupInput", "NodeGroupOutput",
+                    "GeometryNodeJoinGeometry")]
+    check("nodes: every working node sits in a frame", not unframed,
+          unframed)
+    panels = [i.name for i in tree.interface.items_tree
+              if i.item_type == 'PANEL']
+    check("nodes: modifier inputs grouped in panels",
+          {"Style", "Visibility", "Color", "Instances"} <= set(panels),
+          panels)
+    check("nodes: shared groups are reused by a second molecule",
+          len([g for g in bpy.data.node_groups
+               if g.name.startswith(nodes.GROUP_ATOMS)]) == 1)
+
+    # color by attribute / by element, through the node tree
+    ramp = nodes.find_colormap_node(mod)
+    check("color: Colormap ramp node present", ramp is not None)
+    before = evaluated_bond_colors(obj)
+    mesh_before = point_values(obj, "ElementColor", "vector")
     tools = bpy.context.scene.xyz_mol_tools
     tools.color_attribute = "charge"
     res = bpy.ops.xyz_molecule.color_by_attribute()
-    after = point_values(obj, "ElementColor", "vector")
-    check("features: color by charge changes colors",
-          res == {'FINISHED'} and after != before, res)
+    after = evaluated_bond_colors(obj)
+    check("color: color by charge changes the rendered colors",
+          res == {'FINISHED'} and after is not None and after != before,
+          res)
+    check("color: imported element colors left untouched",
+          point_values(obj, "ElementColor", "vector") == mesh_before)
+    check("color: Color by Attribute input on",
+          nodes.get_gn_input(mod, "Color by Attribute") in (True, 1))
+    tools.colormap = 'GRAYSCALE'
+    elems_ramp = ramp.color_ramp.elements
+    check("color: preset loads into the ramp",
+          len(elems_ramp) == 2
+          and tuple(elems_ramp[0].color)[:3] == (0.0, 0.0, 0.0),
+          len(elems_ramp))
+    gray = evaluated_bond_colors(obj)
+    check("color: rendered colors follow the ramp", gray != after)
+    elems_ramp[0].color = (1.0, 0.0, 0.0, 1.0)       # user edits the ramp
+    tools.colormap = 'KEEP'
+    bpy.ops.xyz_molecule.color_by_attribute()
+    check("color: Apply keeps a hand-edited ramp",
+          tuple(ramp.color_ramp.elements[0].color)[:3] == (1.0, 0.0, 0.0))
+    tools.colormap = 'VIRIDIS'
+    check("color: Viridis preset has 10 stops",
+          len(ramp.color_ramp.elements) == 10)
     bpy.ops.xyz_molecule.color_by_element()
-    restored = point_values(obj, "ElementColor", "vector")
-    check("features: color by element restores CPK colors",
-          max(abs(a - b) for a, b in zip(before, restored)) < 1e-5)
+    check("color: color by element restores CPK colors",
+          evaluated_bond_colors(obj) == before)
 
     # instance swap / reset
     cube_data = bpy.data.meshes.new("SwapCube")
@@ -205,6 +272,35 @@ def feature_checks(tmp):
     obj = bpy.context.view_layer.objects.active
     check("features: 1x1x1 returns to the primitive cell",
           real_atom_count(obj) == 5, real_atom_count(obj))
+
+    # upgrade of a tree made by add-on 2.2.0 (simulated: flat group
+    # without the colour stage)
+    old = bpy.data.node_groups.new("Old_GN", 'GeometryNodeTree')
+    old["xyz_molecule_tree"] = True
+    sock = old.interface.new_socket("Style", in_out='INPUT',
+                                    socket_type='NodeSocketInt')
+    old.interface.new_socket("Geometry", in_out='INPUT',
+                             socket_type='NodeSocketGeometry')
+    old.interface.new_socket("Geometry", in_out='OUTPUT',
+                             socket_type='NodeSocketGeometry')
+    old[nodes.SOCKET_ID_KEY] = json.dumps({"Style": sock.identifier})
+    activate(obj)
+    for m in list(obj.modifiers):
+        obj.modifiers.remove(m)
+    legacy = obj.modifiers.new("Molecule", 'NODES')
+    legacy.node_group = old
+    nodes.set_gn_input(legacy, "Style", nodes.STYLE_LICORICE)
+    check("upgrade: old tree detected", nodes.needs_upgrade(legacy))
+    res = bpy.ops.xyz_molecule.reload()
+    obj = bpy.context.view_layer.objects.active
+    new_mod = nodes.find_molecule_modifier(obj)
+    check("upgrade: reload builds the organised tree",
+          res == {'FINISHED'} and new_mod is not None
+          and not nodes.needs_upgrade(new_mod), res)
+    check("upgrade: style kept",
+          nodes.get_gn_input(new_mod, "Style") == nodes.STYLE_LICORICE)
+    check("upgrade: one molecule modifier",
+          len([m for m in obj.modifiers if m.type == 'NODES']) == 1)
 
     # CSV import with non-element labels
     csv = write(tmp, "points.csv",

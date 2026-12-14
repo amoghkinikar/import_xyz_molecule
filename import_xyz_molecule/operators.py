@@ -964,8 +964,8 @@ class XYZMOL_OT_reset_instance(Operator):
 # ---------------------------------------------------------------------------
 
 class XYZMOL_OT_color_by_attribute(Operator):
-    """Color atoms (and bonds) by a scalar attribute using a scientific
-    colormap"""
+    """Color atoms (and bonds) by a scalar attribute through the
+    molecule's Colormap ramp (editable in the Geometry Nodes tree)"""
     bl_idname = "xyz_molecule.color_by_attribute"
     bl_label = "Color by Attribute"
     bl_options = {'REGISTER', 'UNDO'}
@@ -980,13 +980,30 @@ class XYZMOL_OT_color_by_attribute(Operator):
         if tools.color_attribute in ("", 'NONE'):
             self.report({'ERROR'}, "No scalar attribute to color by.")
             return {'CANCELLED'}
-        vmin = None if tools.color_auto_range else tools.color_min
-        vmax = None if tools.color_auto_range else tools.color_max
+        mod = nodes.find_molecule_modifier(obj)
         try:
-            vmin, vmax = materials.apply_colormap_to_mesh(
-                obj.data, tools.color_attribute,
-                colormap=tools.colormap, vmin=vmin, vmax=vmax,
-            )
+            if nodes.needs_upgrade(mod) or mod is None:
+                # Tree from add-on 2.2.0 or older: bake colours on the CPU.
+                colormap = ('VIRIDIS' if tools.colormap == 'KEEP'
+                            else tools.colormap)
+                vmin = None if tools.color_auto_range else tools.color_min
+                vmax = None if tools.color_auto_range else tools.color_max
+                vmin, vmax = materials.apply_colormap_to_mesh(
+                    obj.data, tools.color_attribute,
+                    colormap=colormap, vmin=vmin, vmax=vmax,
+                )
+            else:
+                vmin, vmax = materials.attribute_range(
+                    obj.data, tools.color_attribute)
+                if not tools.color_auto_range:
+                    vmin, vmax = tools.color_min, tools.color_max
+                nodes.set_gn_input(mod, "Color Attribute",
+                                   tools.color_attribute)
+                nodes.set_gn_input(mod, "Auto Range",
+                                   tools.color_auto_range)
+                nodes.set_gn_input(mod, "Color Min", float(vmin))
+                nodes.set_gn_input(mod, "Color Max", float(vmax))
+                nodes.set_gn_input(mod, "Color by Attribute", True)
         except ValueError as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
@@ -1013,6 +1030,14 @@ class XYZMOL_OT_color_by_element(Operator):
 
     def execute(self, context):
         obj = active_molecule(context)
+        mod = nodes.find_molecule_modifier(obj)
+        if mod is not None and not nodes.needs_upgrade(mod):
+            # The element colours were never overwritten: just switch the
+            # colormap stage off.
+            nodes.set_gn_input(mod, "Color by Attribute", False)
+            obj.update_tag()
+            context.view_layer.update()
+            return {'FINISHED'}
         elements_in_file = builder.get_molecule_elements(obj)
         try:
             table = json.loads(obj[builder.PROP_TABLE])
