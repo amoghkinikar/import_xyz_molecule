@@ -239,6 +239,11 @@ def _pick_engine(scene, high_quality):
 _EEVEE_AO_SETTINGS = (("use_raytracing", True),)  # raytraced AO
 
 
+def _warn(what, exc):
+    """Report a best-effort cleanup failure on the console."""
+    print(f"XYZ Molecule Importer: {what}: {exc!r}")
+
+
 def _snapshot(scene):
     """Everything render_figure changes, so it can be put back."""
     render = scene.render
@@ -290,19 +295,19 @@ def _restore(scene, saved):
     ):
         try:
             step()
-        except Exception:
-            pass   # one failed restore must not block the others
+        except Exception as exc:  # one failure must not block the others
+            _warn("could not restore a render setting", exc)
     eevee = getattr(scene, "eevee", None)
     for attr, value in saved["eevee"].items():
         try:
             setattr(eevee, attr, value)
-        except Exception:
-            pass
+        except Exception as exc:
+            _warn(f"could not restore EEVEE {attr}", exc)
     if saved["cycles_samples"] is not None:
         try:
             scene.cycles.samples = saved["cycles_samples"]
-        except Exception:
-            pass
+        except Exception as exc:
+            _warn("could not restore Cycles samples", exc)
 
 
 def _composite_over_white(filepath):
@@ -410,8 +415,8 @@ def render_figure(context, obj, filepath=None, resolution=1600,
             if temp is not None:
                 try:
                     _remove_object_and_data(temp)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _warn(f"could not remove temporary {temp.name}", exc)
 
     if background == 'WHITE':
         _composite_over_white(filepath)

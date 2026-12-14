@@ -479,7 +479,10 @@ def normalize_repeats_for_ui(obj):
 
 def primitive_atom_count(obj):
     """Atoms in one primitive cell (total real atoms / current repeats)."""
-    counts = sum(json.loads(obj.get(builder.PROP_COUNTS, "{}")).values())
+    try:
+        counts = sum(json.loads(obj.get(builder.PROP_COUNTS, "{}")).values())
+    except (TypeError, ValueError, AttributeError):
+        return 0
     nx, ny, nz = builder.normalize_repeats(stored_repeats(obj))
     cells = nx * ny * nz
     return counts // cells if cells and counts else counts
@@ -705,6 +708,19 @@ class XYZMOL_OT_set_style(Operator):
 # Element tools
 # ---------------------------------------------------------------------------
 
+def toggle_element_visibility(context, obj, element):
+    """Hide ``element`` if it is visible, show it if it is hidden."""
+    hidden = builder.get_hidden_elements(obj)
+    if element in hidden:
+        hidden.discard(element)
+    else:
+        hidden.add(element)
+    builder.set_hidden_elements(obj, hidden)
+    builder.apply_hidden_elements(obj)
+    obj.update_tag()
+    context.view_layer.update()
+
+
 class XYZMOL_OT_toggle_element(Operator):
     """Show or hide all atoms of one element"""
     bl_idname = "xyz_molecule.toggle_element"
@@ -718,16 +734,8 @@ class XYZMOL_OT_toggle_element(Operator):
         return active_molecule(context) is not None
 
     def execute(self, context):
-        obj = active_molecule(context)
-        hidden = builder.get_hidden_elements(obj)
-        if self.element in hidden:
-            hidden.discard(self.element)
-        else:
-            hidden.add(self.element)
-        builder.set_hidden_elements(obj, hidden)
-        builder.apply_hidden_elements(obj)
-        obj.update_tag()
-        context.view_layer.update()
+        toggle_element_visibility(context, active_molecule(context),
+                                  self.element)
         return {'FINISHED'}
 
 
@@ -746,7 +754,8 @@ class XYZMOL_OT_hide_hydrogens(Operator):
         if "H" not in builder.get_molecule_elements(obj):
             self.report({'INFO'}, "This molecule has no hydrogens.")
             return {'CANCELLED'}
-        return bpy.ops.xyz_molecule.toggle_element(element="H")
+        toggle_element_visibility(context, obj, "H")
+        return {'FINISHED'}
 
 
 class XYZMOL_OT_show_all_elements(Operator):
