@@ -121,8 +121,9 @@ def element_counts(obj):
 # These are real add-on properties stored on the molecule object. Each one
 # pushes its value into the Geometry Nodes modifier when changed. Drawing
 # these -- instead of the modifier's own ID-properties -- means the sidebar
-# never depends on when Blender chooses to create those ID-properties,
-# which differs between 4.x and 5.x and left the controls blank.
+# never depends on when Blender chooses to create those ID-properties
+# (which has changed between Blender versions and left the controls
+# blank).
 
 # (property name, node group input socket name)
 DISPLAY_SOCKETS = (

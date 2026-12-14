@@ -9,8 +9,7 @@ One node group drives everything the sidebar exposes:
 * Optional alignment of instances to a per-point vector attribute
   (e.g. ``forces`` from extxyz, or the computed ``BondDir``).
 
-Only nodes available since Blender 4.0 are used, so the tree builds on any
-4.x/5.x Blender.
+Requires Blender 5.1 or newer (see blender_manifest.toml).
 """
 
 import json
@@ -73,17 +72,6 @@ def _socket(node, name, sock_types=None, output=False):
     return matches[0]
 
 
-def _new_node(ng, *bl_idnames):
-    """Create the first node type that exists in this Blender version."""
-    last_error = None
-    for idname in bl_idnames:
-        try:
-            return ng.nodes.new(idname)
-        except RuntimeError as exc:
-            last_error = exc
-    raise last_error
-
-
 def iter_input_sockets(ng):
     """Snapshot of a group's input sockets as plain tuples.
 
@@ -103,17 +91,11 @@ def iter_input_sockets(ng):
 
 
 def _write_modifier_input(mod, identifier, value):
-    """Write one value onto a Geometry Nodes modifier (4.x/5.x safe)."""
+    """Write one value onto a Geometry Nodes modifier input."""
     try:
         mod[identifier] = value
         return True
     except (KeyError, TypeError):
-        pass
-    try:  # newer property-bag API
-        socket = getattr(mod.properties.inputs, identifier)
-        socket.value = value
-        return True
-    except AttributeError:
         return False
 
 
@@ -515,9 +497,7 @@ def create_molecule_geometry_nodes(obj, atom_material, bond_material,
     attr_vector.data_type = 'FLOAT_VECTOR'
     links.new(gi("Vector Attribute"), attr_vector.inputs["Name"])
 
-    align = _new_node(ng,
-                      "FunctionNodeAlignRotationToVector",   # 4.1+
-                      "FunctionNodeAlignEulerToVector")      # 4.0 fallback
+    align = ng.nodes.new("FunctionNodeAlignRotationToVector")
     align.location = (-650, -300)
     align.axis = 'Z'
     links.new(gi("Align to Vector"), _socket(align, "Factor"))

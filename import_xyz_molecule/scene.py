@@ -231,22 +231,12 @@ def _remove_object_and_data(obj):
 # ---------------------------------------------------------------------------
 
 def _pick_engine(scene, high_quality):
-    if high_quality:
-        candidates = ['CYCLES']
-    else:
-        candidates = ['BLENDER_EEVEE_NEXT', 'BLENDER_EEVEE', 'CYCLES']
-    for engine in candidates:
-        try:
-            scene.render.engine = engine
-            return engine
-        except TypeError:
-            continue
-    return scene.render.engine
+    engine = 'CYCLES' if high_quality else 'BLENDER_EEVEE'
+    scene.render.engine = engine
+    return engine
 
 
-_EEVEE_AO_SETTINGS = (("use_gtao", True),        # EEVEE legacy AO
-                      ("use_raytracing", True),  # EEVEE-Next raytraced AO
-                      ("gtao_distance", 1.0))
+_EEVEE_AO_SETTINGS = (("use_raytracing", True),)  # raytraced AO
 
 
 def _snapshot(scene):
@@ -319,7 +309,7 @@ def _composite_over_white(filepath):
     """Flatten the saved transparent PNG onto a white background.
 
     Runs as a post-process on the written file, so it needs no
-    compositor and works identically on Blender 4.x and 5.x.
+    compositor.
     """
     import numpy as np  # bundled with Blender
 
