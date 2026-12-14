@@ -54,6 +54,9 @@ TEMPLATES_NODE_NAME = "Atom Templates"
 # the live interface collection.
 SOCKET_ID_KEY = "xyz_socket_ids"
 SOCKET_DEFAULT_KEY = "xyz_socket_defaults"
+# Menu (dropdown) inputs: name -> modifier value of each item, in the
+# order of the add-on's integer codes (Style: STYLE_* constants).
+SOCKET_MENU_KEY = "xyz_menu_values"
 
 # Style socket values (imported by the preset operator as well).
 STYLE_BALL_AND_STICK = 0
@@ -132,11 +135,24 @@ def _write_modifier_input(mod, identifier, value):
         return False
 
 
+def _menu_values(mod, socket_name):
+    if mod is None or mod.node_group is None:
+        return None
+    return stored_socket_map(mod.node_group, SOCKET_MENU_KEY).get(
+        socket_name)
+
+
 def set_gn_input(mod, socket_name, value):
-    """Set a Geometry Nodes modifier input by socket name."""
+    """Set a Geometry Nodes modifier input by socket name. Dropdown
+    inputs (Style) take the add-on's integer code."""
     identifier = gn_input_identifier(mod, socket_name)
     if identifier is None:
         return False
+    menu = _menu_values(mod, socket_name)
+    if menu is not None:
+        if not 0 <= int(value) < len(menu):
+            return False
+        value = menu[int(value)]
     return _write_modifier_input(mod, identifier, value)
 
 
@@ -156,9 +172,7 @@ def push_interface_defaults(mod):
     defaults = stored_socket_map(ng, SOCKET_DEFAULT_KEY)
     if ids and defaults:
         for name, default in defaults.items():
-            identifier = ids.get(name)
-            if identifier is not None:
-                _write_modifier_input(mod, identifier, default)
+            set_gn_input(mod, name, default)
         return
     for identifier, _name, socket_type, default in iter_input_sockets(ng):
         if socket_type != 'NodeSocketGeometry' and default is not None:
@@ -197,9 +211,13 @@ def get_gn_input(mod, socket_name):
     if identifier is None:
         return None
     try:
-        return mod[identifier]
+        value = mod[identifier]
     except (KeyError, TypeError):
         return None
+    menu = _menu_values(mod, socket_name)
+    if menu is not None:
+        return menu.index(value) if value in menu else None
+    return value
 
 
 def find_molecule_modifier(obj):
@@ -801,9 +819,9 @@ def _molecule_interface(ng, atom_scale, bond_radius):
     _add_socket(ng, "Geometry", 'NodeSocketGeometry', in_out='OUTPUT')
 
     p = iface.new_panel("Style")
-    add("Style", 'NodeSocketInt', STYLE_BALL_AND_STICK, p, minimum=0,
-        maximum=3, description="0 Ball-and-Stick, 1 Space-Filling, "
-                               "2 Licorice, 3 Wireframe")
+    add("Style", 'NodeSocketMenu', None, p,
+        description="Display style of atoms and bonds")
+    defaults["Style"] = STYLE_BALL_AND_STICK
     add("Atom Scale", 'NodeSocketFloat', atom_scale, p, minimum=0.0,
         description="Sphere radius as a fraction of the element radius")
     add("Bond Radius", 'NodeSocketFloat', bond_radius, p, minimum=0.0,
@@ -877,6 +895,28 @@ def create_molecule_geometry_nodes(obj, atom_material, bond_material,
 
     b = _Builder(ng)
     gi, go = _io(b, -1800, 2000)
+
+    # ---- display style dropdown ----------------------------------------
+    fr = b.frame("Display style")
+    menu = b.node("GeometryNodeMenuSwitch", -1500, -300, fr,
+                  label="Style", data_type='INT')
+    menu.enum_items.clear()
+    for _key, label, description in STYLE_ITEMS:
+        item = menu.enum_items.new(label)
+        item.description = description
+    item_sockets = [s for s in menu.inputs if s.name != "Menu"
+                    and s.identifier.startswith("Item_")]
+    for code, sock in enumerate(item_sockets):
+        sock.default_value = code
+    b.link(gi["Style"], menu.inputs["Menu"])
+    style = menu.outputs[0]
+    # The modifier stores a dropdown choice as the item's number, which
+    # Blender only exposes through the item socket's "Item_<n>" name.
+    ng[SOCKET_MENU_KEY] = json.dumps(
+        {"Style": [int(s.identifier.split("_")[1]) for s in item_sockets]})
+    for item in ng.interface.items_tree:
+        if item.item_type == 'SOCKET' and item.name == "Style":
+            item.default_value = STYLE_ITEMS[0][1]
 
     # ---- dynamic bonds ---------------------------------------------------
     fr = b.frame("1  Dynamic bonds (trajectories)")
@@ -953,7 +993,8 @@ def create_molecule_geometry_nodes(obj, atom_material, bond_material,
     atoms = _group_node(b, atoms_group, 1380, 260, fr, "Atoms")
     b.link(colored, atoms.inputs["Geometry"])
     b.link(templates.outputs["Instances"], atoms.inputs["Templates"])
-    for name in ("Style", "Atom Scale", "Bond Radius", "Show Atoms",
+    b.link(style, atoms.inputs["Style"])
+    for name in ("Atom Scale", "Bond Radius", "Show Atoms",
                  "Show Ghost Atoms", "Dynamic Bonds", "Random Rotation",
                  "Scale Jitter", "Seed", "Align to Vector",
                  "Vector Attribute"):
@@ -964,7 +1005,8 @@ def create_molecule_geometry_nodes(obj, atom_material, bond_material,
     bonds = _group_node(b, bonds_group, 1380, -300, fr, "Bonds")
     b.link(colored, bonds.inputs["Geometry"])
     bonds.inputs["Material"].default_value = bond_material
-    for src, dst in (("Style", "Style"), ("Bond Radius", "Bond Radius"),
+    b.link(style, bonds.inputs["Style"])
+    for src, dst in (("Bond Radius", "Bond Radius"),
                      ("Show Bonds", "Show Bonds"),
                      ("Show Ghost Atoms", "Show Ghost Atoms"),
                      ("Bond Resolution", "Resolution"),
@@ -977,7 +1019,7 @@ def create_molecule_geometry_nodes(obj, atom_material, bond_material,
     b.link(join.outputs["Geometry"], go["Geometry"])
     _tidy(ng)
     _auto_layout(ng, [
-        ["1  Dynamic bonds (trajectories)"],
+        ["1  Dynamic bonds (trajectories)", "Display style"],
         ["2  Color by Attribute (edit the Colormap ramp freely)"],
         ["3  Atoms", "4  Bonds"],
     ])

@@ -140,7 +140,12 @@ def feature_checks(tmp):
     bpy.ops.xyz_molecule.set_style(style='SPACE_FILLING')
     check("features: style Space-Filling",
           nodes.get_gn_input(mod, "Style") == nodes.STYLE_SPACE_FILLING)
+    _atoms, sf_polys = evaluated_counts(obj)
+    check("features: Space-Filling draws no bonds", sf_polys == 0, sf_polys)
     bpy.ops.xyz_molecule.set_style(style='BALL_AND_STICK')
+    _atoms, bs_polys = evaluated_counts(obj)
+    check("features: Ball-and-Stick draws bonds again", bs_polys > 0,
+          bs_polys)
 
     # hide / show hydrogens
     index = point_values(obj, "IndexOfElement")
