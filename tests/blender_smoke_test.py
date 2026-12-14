@@ -12,6 +12,7 @@ Prints one PASS/FAIL line per check and exits with code 1 on any
 failure. Paste the whole output back.
 """
 
+import json
 import os
 import struct
 import sys
@@ -68,6 +69,159 @@ def evaluated_counts(obj):
     polys = len(mesh.polygons) if mesh else 0
     ev.to_mesh_clear()
     return instances, polys
+
+
+def activate(obj):
+    for other in bpy.context.selected_objects:
+        other.select_set(False)
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+
+
+def point_values(obj, name, prop="value"):
+    attr = obj.data.attributes.get(name)
+    if attr is None:
+        return None
+    width = 3 if prop in ("vector", "color") else 1
+    if prop == "color":
+        width = 4
+    vals = [0.0] * (width * len(attr.data))
+    attr.data.foreach_get(prop, vals)
+    return vals
+
+
+def real_atom_count(obj):
+    return sum(json.loads(obj.get(builder.PROP_COUNTS, "{}")).values())
+
+
+def feature_checks(tmp):
+    """Sidebar operators on a small periodic molecule with a charge
+    column, plus CSV import."""
+    text = (
+        "5\n"
+        'Lattice="6 0 0 0 6 0 0 0 6" '
+        "Properties=species:S:1:pos:R:3:charge:R:1 pbc=\"T T T\"\n"
+        "C 3 3 3 -0.4\n"
+        "H 3.63 3.63 3.63 0.1\n"
+        "H 2.37 2.37 3.63 0.1\n"
+        "H 2.37 3.63 2.37 0.1\n"
+        "H 3.63 2.37 2.37 0.1\n"
+    )
+    path = write(tmp, "ch4.extxyz", text)
+    res, obj = import_xyz(path)
+    check("features: CH4 import finished", res == {'FINISHED'} and obj, res)
+    if obj is None:
+        return
+    activate(obj)
+    check("features: charge column imported",
+          obj.data.attributes.get("charge") is not None)
+    elems = builder.get_molecule_elements(obj)
+    h_index = elems.index("H")
+    mod = nodes.find_molecule_modifier(obj)
+
+    # display style
+    bpy.ops.xyz_molecule.set_style(style='SPACE_FILLING')
+    check("features: style Space-Filling",
+          nodes.get_gn_input(mod, "Style") == nodes.STYLE_SPACE_FILLING)
+    bpy.ops.xyz_molecule.set_style(style='BALL_AND_STICK')
+
+    # hide / show hydrogens
+    index = point_values(obj, "IndexOfElement")
+    n_h = sum(1 for i in index if i == h_index)
+    bpy.ops.xyz_molecule.hide_hydrogens()
+    hidden = point_values(obj, "ElementHidden")
+    check("features: Hide Hydrogens hides every H",
+          hidden is not None and sum(hidden) == n_h and n_h >= 4,
+          f"{None if hidden is None else sum(hidden)} of {n_h}")
+    bpy.ops.xyz_molecule.hide_hydrogens()
+    check("features: Hide Hydrogens again shows them",
+          sum(point_values(obj, "ElementHidden")) == 0)
+    bpy.ops.xyz_molecule.toggle_element(element="C")
+    bpy.ops.xyz_molecule.show_all_elements()
+    check("features: Show All", sum(point_values(obj, "ElementHidden")) == 0)
+
+    # select element, object mode and edit mode
+    bpy.ops.xyz_molecule.select_element(element="H")
+    sel = [i for i, v in enumerate(obj.data.vertices) if v.select]
+    check("features: select H (object mode)",
+          len(sel) == n_h and all(index[i] == h_index for i in sel),
+          len(sel))
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.xyz_molecule.select_element(element="C")
+    bpy.ops.mesh.xyz_attribute_to_selection(
+        attr_name="Tag", domain='POINT', data_type='FLOAT',
+        value_float=2.0, only_selected=True)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    sel = [i for i, v in enumerate(obj.data.vertices) if v.select]
+    check("features: select C (edit mode)",
+          sel and all(index[i] == elems.index("C") for i in sel), len(sel))
+    tag = point_values(obj, "Tag")
+    check("features: attribute stamp on selection",
+          tag is not None and sum(tag) == 2.0 * len(sel), tag)
+
+    # color by attribute / by element
+    before = point_values(obj, "ElementColor", "vector")
+    tools = bpy.context.scene.xyz_mol_tools
+    tools.color_attribute = "charge"
+    res = bpy.ops.xyz_molecule.color_by_attribute()
+    after = point_values(obj, "ElementColor", "vector")
+    check("features: color by charge changes colors",
+          res == {'FINISHED'} and after != before, res)
+    bpy.ops.xyz_molecule.color_by_element()
+    restored = point_values(obj, "ElementColor", "vector")
+    check("features: color by element restores CPK colors",
+          max(abs(a - b) for a, b in zip(before, restored)) < 1e-5)
+
+    # instance swap / reset
+    cube_data = bpy.data.meshes.new("SwapCube")
+    cube = bpy.data.objects.new("SwapCube", cube_data)
+    bpy.context.scene.collection.objects.link(cube)
+    activate(obj)
+    tools.swap_element = "H"
+    tools.swap_object = cube
+    res = bpy.ops.xyz_molecule.swap_instance()
+    coll = builder.find_atom_collection(obj)
+    tmpl = builder.find_template_object(coll, h_index)
+    check("features: swap H instance to cube",
+          res == {'FINISHED'} and tmpl is not None
+          and tmpl.data == cube_data, res)
+    bpy.ops.xyz_molecule.reset_instance()
+    tmpl = builder.find_template_object(coll, h_index)
+    check("features: reset H instance to sphere",
+          tmpl is not None and tmpl.data != cube_data)
+
+    # supercell, then reload keeps it
+    res = bpy.ops.xyz_molecule.build_supercell(nx=2, ny=2, nz=1)
+    obj = bpy.context.view_layer.objects.active
+    check("features: 2x2x1 supercell has 20 atoms",
+          res == {'FINISHED'} and real_atom_count(obj) == 20,
+          real_atom_count(obj))
+    res = bpy.ops.xyz_molecule.reload()
+    obj = bpy.context.view_layer.objects.active
+    check("features: reload keeps the supercell",
+          res == {'FINISHED'} and real_atom_count(obj) == 20,
+          real_atom_count(obj))
+    res = bpy.ops.xyz_molecule.build_supercell(nx=1, ny=1, nz=1)
+    obj = bpy.context.view_layer.objects.active
+    check("features: 1x1x1 returns to the primitive cell",
+          real_atom_count(obj) == 5, real_atom_count(obj))
+
+    # CSV import with non-element labels
+    csv = write(tmp, "points.csv",
+                "label,x,y,z,val\nC,0,0,0,1\nfoo,1,0,0,2\nbar,2,0,0,3\n")
+    before_objs = set(bpy.data.objects)
+    res = bpy.ops.import_mesh.xyz_csv_points(filepath=csv)
+    new = [o for o in bpy.data.objects
+           if o not in before_objs and builder.is_molecule(o)]
+    pts = new[0] if new else None
+    check("features: CSV import finished", res == {'FINISHED'} and pts, res)
+    if pts is not None:
+        check("features: CSV labels kept",
+              sorted(builder.get_molecule_elements(pts))
+              == ["C", "bar", "foo"],
+              builder.get_molecule_elements(pts))
+        check("features: CSV extra column imported",
+              pts.data.attributes.get("val") is not None)
 
 
 def main():
@@ -198,7 +352,14 @@ def main():
         check(f"figure: {field} restored", before[field] == after[field],
               f"{before[field]} -> {after[field]}")
 
-    # ---- 6. unregister ---------------------------------------------------
+    # ---- 6. sidebar features and CSV import ------------------------------
+    try:
+        feature_checks(tmp)
+    except Exception as exc:
+        traceback.print_exc()
+        check("feature checks ran", False, exc)
+
+    # ---- 7. unregister ---------------------------------------------------
     try:
         addon.unregister()
         check("unregister", True)
